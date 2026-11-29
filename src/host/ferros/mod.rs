@@ -2,6 +2,8 @@
 //!
 //! The process holds three capabilities the caller names by grant slot (`Caps`): the display endpoint, the touch endpoint, its own surface (a full screen of 64-bit pixels; ferros WINDOWS.md). The syscalls are inlined here (ferros_sys is not a published crate): `call`, `dma`, `sleep`, the counter.
 //!
+//! Touches (owner 2026-11-28: "Touch, ideally doorbelled or event related of course"): a thread of the shell's own holds the touch server's CHANGES call with its `WAIT` byte (ferros payloads/touch, op 0), answered only when a contact event lands, and hands the records to the frame loop thru the bell; it holds the next once the frame loop has taken them, so the server's squash of a slow reader's moves holds as before. Behind, it holds no call (another window's touches are not this one's, and a held call would take them from the reader in front); in front again it reads and drops what queued meanwhile, then holds.
+//!
 //! Front, behind and keys (ferros WINDOWS.md "The helm", owner 2026-11-11: "Home backgrounds the kist so depending on how it was designed, like Photon, it doesn't die but it stops rendering everything and stops playing anything except for notifications", "back should signal escape to the app and go up one page"): a thread of the shell's own holds the display's op 62, answered when the display puts this window behind, brings it to the front or hands it a key. Behind, the frame loop draws nothing and reads no touches: it sleeps until the display or the app's own threads ring (`Bell`), taking in the app's user events and its tick as they come, and the app hears it lost focus (`Event::Focused(false)`, `on_focus_changed(false)`). In front again: focus back, `on_window_shown`, and the next frame drawn whole. Back's Escape arrives as a key press and release, as from a keyboard.
 //!
 //! The keyboard (ferros WINDOWS.md "The keyboard"): when the app's focused widget wants the soft keyboard (`FluorApp::wants_keyboard`, as on Android) the host asks the display for it (op 68), and lets it go when focus leaves the field. The system keyboard then types into this window thru the display: its text arrives on the same held op 62 as an IME commit (`Event::Ime(Ime::Commit)`), its enter and delete as key presses and releases, in the order they were typed, and the rows it covers as `FluorApp::on_keyboard_inset`, so the app keeps its field above them. The text itself never goes to the console.
@@ -268,6 +270,10 @@ const KEY_UP: u8 = 0x52;
 const KEY_AGAIN: u8 = 0x79;
 /// The most records one reply of the touch server's op 0 carries (ferros payloads/touch, CHANGES); it holds up to 64 waiting.
 const TOUCH_BATCH: usize = 1 << 4;
+/// A contact record's bytes (ferros payloads/touch): id, phase, kind, pressure, x u16, y u16, major u16, minor u16.
+const TOUCH_RECORD: usize = 12;
+/// Op 0's second byte: the call is held while nothing is new, answered when the next contact event lands (ferros payloads/touch, 2026-11-28).
+const TOUCH_WAIT: u8 = 1;
 
 /// The window's bell: what the display last said of this window (behind or in front, the keys it handed over) and whether anything rang since the frame loop last looked, the app's own threads' sends included. The frame loop sleeps on it while behind; nothing polls.
 pub struct Bell {
@@ -293,6 +299,8 @@ struct BellState {
     /// The watch has ended (`watch`): no display answers this window any more (two failed calls in a row, or a display without op 62), or there never was a watch.
     /// A lost display is then gone for good.
     gone: bool,
+    /// The touch server's records the touch thread read while in front (`listen`), oldest first, not yet taken by the frame loop; it holds no next call until they are.
+    touches: Vec<[u8; TOUCH_RECORD]>,
     rung: bool,
 }
 
@@ -305,6 +313,7 @@ struct Rung {
     bake: bool,
     lost: bool,
     gone: bool,
+    touches: Vec<[u8; TOUCH_RECORD]>,
 }
 
 /// `EV_SAFE`'s payload as a [`SafeArea`] of the window's own pixels (the window is the app's frame).
@@ -333,10 +342,37 @@ impl Bell {
     }
 
     /// Whether the window is behind, the keys and text since the last take, the keyboard's place if it moved since, whether the display's bake changed since, and whether a display that took a show ended (`lost`) or none answers any more (`gone`).
+    /// The touch records too: once taken, the touch thread holds its next call (`touch_turn`), so it is woken when there were any.
     fn take(&self) -> Rung {
         let mut s = self.state.lock().unwrap();
         s.rung = false;
-        Rung { behind: s.behind, typed: core::mem::take(&mut s.typed), inset: s.inset.take(), safe: s.safe.take(), bake: core::mem::take(&mut s.bake), lost: s.lost, gone: s.gone }
+        let touches = core::mem::take(&mut s.touches);
+        if !touches.is_empty() {
+            self.cv.notify_all();
+        }
+        Rung { behind: s.behind, typed: core::mem::take(&mut s.typed), inset: s.inset.take(), safe: s.safe.take(), bake: core::mem::take(&mut s.bake), lost: s.lost, gone: s.gone, touches }
+    }
+
+    /// The touch thread's records, for the frame loop: kept while the window is in front, dropped while it is behind or held behind on a lost display (they were made on another window).
+    fn touched(&self, records: &[u8]) {
+        let mut s = self.state.lock().unwrap();
+        if s.behind || s.lost {
+            return;
+        }
+        s.touches.extend(records.chunks_exact(TOUCH_RECORD).map(|r| <[u8; TOUCH_RECORD]>::try_from(r).unwrap()));
+        s.rung = true;
+        self.cv.notify_all();
+    }
+
+    /// Asleep until the touch thread may hold its next call: the window in front and the records it last read taken. True when the window was behind meanwhile (what queued at the server since is another window's, to be dropped first).
+    fn touch_turn(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let mut was_behind = false;
+        while s.behind || s.lost || !s.touches.is_empty() {
+            was_behind |= s.behind || s.lost;
+            s = self.cv.wait(s).unwrap();
+        }
+        was_behind
     }
 
     /// Whether the window is behind now, as the display last said (or held behind on a lost display), without taking anything: the one gate the frame's draw reads (`FerrosShell::draw`).
@@ -429,6 +465,43 @@ fn watch_events(display: u64, base: u64, bell: &Bell) {
                 }
             }
         });
+    }
+}
+
+/// The window's touches (ferros payloads/touch op 0), on a thread of their own: the CHANGES call held there with `TOUCH_WAIT` (answered when a contact event lands), its records handed to the frame loop thru `bell` (`Bell::touched`), the next call held once the frame loop took them (`Bell::touch_turn`). Behind, no call is held; in front again what queued meanwhile is read with plain `[0]` calls and dropped, as the frame loop dropped it before 2026-11-28. Ends when two calls in a row fail (a token that is no touch server's; a server that ended holding the call fails it once, and the next call waits for the one after it) or a reply carries no count byte.
+fn listen(touch: u64, bell: Arc<Bell>) {
+    let mut r = [0u8; 1 + TOUCH_RECORD * TOUCH_BATCH];
+    let mut failed = false;
+    loop {
+        if bell.touch_turn() {
+            // Read until a reply carries less than a full batch: one read took at most `TOUCH_BATCH` of the up to 64 the server holds. A failed call (no touch server) ends it too: its count byte would be the last reply's, and a full one would never end.
+            loop {
+                let n = sys::call(touch, &[0], &mut r);
+                if n == 0 || n == sys::ERR || (r[0] as usize) < TOUCH_BATCH {
+                    break;
+                }
+            }
+        }
+        // A touch server from before the doorbell (op 2's features byte without bit 0) answers this at once and the thread would spin: that pairing is wrong, and the fix is the stow order (the touch server first on every device), not a poll here.
+        let n = sys::call(touch, &[0, TOUCH_WAIT], &mut r);
+        if n == sys::ERR {
+            if failed {
+                println!("fluor: the touch server failed two calls in a row; no touches from here on");
+                return;
+            }
+            failed = true;
+            continue;
+        }
+        failed = false;
+        if n == 0 {
+            println!("fluor: the touch server answered CHANGES with nothing; no touches from here on");
+            return;
+        }
+        // The touch server says how many records it sent; a reply shorter than its count is a bug there, and the slice panics on it.
+        let count = r[0] as usize;
+        if count != 0 {
+            bell.touched(&r[1..1 + count * TOUCH_RECORD]);
+        }
     }
 }
 
@@ -1325,7 +1398,7 @@ fn mine(display: u64, base: u64, x: u16, y: u16) -> bool {
     sys::call(display, &m, &mut r) >= 1 && r[0] == 1
 }
 
-/// Run `app` on the panel until it asks to close (an `EventResponse::Close`): frames at most 120 a second, touches polled between them while the window is in front; behind (the person went home or flipped to another kist), asleep until the display or the app's own threads ring (`Bell`). `ru` is the resolution unit for the viewport (what the device's density would set on Android; 1.0 is fluor's native scale). `size` is the app's frame, centred on the panel, or the whole panel — a 1344 × 2992 frame is 16 MiB of scratch alone, more than a small arc holds.
+/// Run `app` on the panel until it asks to close (an `EventResponse::Close`): frames at most 120 a second, the touches the touch thread read (`listen`) taken in at each while the window is in front; behind (the person went home or flipped to another kist), asleep until the display or the app's own threads ring (`Bell`). `ru` is the resolution unit for the viewport (what the device's density would set on Android; 1.0 is fluor's native scale). `size` is the app's frame, centred on the panel, or the whole panel — a 1344 × 2992 frame is 16 MiB of scratch alone, more than a small arc holds.
 /// The depth is the app's: an app implementing `FluorApp` (8-bit) runs on the 8-bit shell as before, one implementing `FluorApp<G2t16>` on the 16-bit one, with the see-through bit wherever it drew nothing.
 pub fn run_app<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps, ru: Coord, size: Option<(u32, u32)>) -> Result<(), String> {
     run_app_with(app, caps, ru, size, |shell: &mut FerrosShell<A, P>, contacts: &[Contact]| {
@@ -1377,6 +1450,13 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
         if std::thread::Builder::new().name(String::from("fluor-window")).stack_size(1 << 16).spawn(move || watch(display, base, watching)).is_err() {
             // No watch: nothing would ever say a display answers again, so a lost display is gone (a failed show ends the app, as before).
             bell.ring(|s| s.gone = true);
+        }
+    }
+    // The touches on a thread of their own, the touch server's CHANGES call held there (`listen`). None spawned: the app runs without touch, said.
+    {
+        let bell = bell.clone();
+        if std::thread::Builder::new().name(String::from("fluor-touch")).stack_size(1 << 16).spawn(move || listen(touch, bell)).is_err() {
+            println!("fluor: no touch thread; the app runs without touch");
         }
     }
     let mut behind = false;
@@ -1440,7 +1520,7 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             (t_draw, t_present, t_show, t_max, n_frames) = (0, 0, 0, 0, 0);
         }
         // What the display said of this window since the last pass (`watch`): behind or in front, the keys and text it handed over, the keyboard's place, and whether its bake changed (a brightness change: the bake asked again, and the next frame drawn and baked whole).
-        let Rung { behind: now_behind, typed, inset, safe, bake: rebake, lost, gone } = bell.take();
+        let Rung { behind: now_behind, typed, inset, safe, bake: rebake, lost, gone, touches } = bell.take();
         // A display that took a show ended, and none answers this window any more (the watch has ended): nothing will ever show it again.
         if lost && gone {
             return Err(String::from("the display ended, and none answers this window"));
@@ -1467,13 +1547,7 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             println!("fluor: {}", if behind { "behind (home, or another kist in front): nothing drawn until it is back" } else { "in front again" });
             shell.set_behind(behind);
             if !behind {
-                // The touches queued while it was behind were made on another window (the map, another kist): dropped, never replayed into this one. Read until a reply carries less than a full batch: one read took at most `TOUCH_BATCH` of the up to 64 the server holds, and the rest were then taken as this app's. A failed call (no touch server) ends it too: its count byte would be the last reply's, and a full one would never end.
-                loop {
-                    let n = sys::call(touch, &[0], &mut r);
-                    if n == 0 || n == sys::ERR || (r[0] as usize) < TOUCH_BATCH {
-                        break;
-                    }
-                }
+                // The touches queued while it was behind were made on another window (the map, another kist): dropped, never replayed into this one, by the touch thread before it holds its next call (`listen`).
                 foreign = 0;
             }
         }
@@ -1507,30 +1581,24 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
                 }
             }
         }
-        let n = sys::call(touch, &[0], &mut r) as usize;
         contacts.clear();
-        if n >= 1 && n != sys::ERR as usize {
-            // The touch server says how many records it sent; a reply shorter than its count is a bug there, and the slice panics on it.
-            let count = r[0] as usize;
-            for k in 0..count {
-                let rec = &r[1 + k * 12..1 + (k + 1) * 12];
-                let x = (u16::from_le_bytes([rec[4], rec[5]]) as f32 * sx) as i32 - fx as i32;
-                let y = (u16::from_le_bytes([rec[6], rec[7]]) as f32 * sy) as i32 - fy as i32;
-                // A finger outside the app's frame is not the app's; it is dropped, not pulled to the edge. Nor is one that landed where another window (or a corner of the circle) is in front: the display says, once per contact as it enters.
-                if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
-                    continue;
-                }
-                if rec[1] == 0 && !mine(display, base, (x + fx as i32) as u16, (y + fy as i32) as u16) {
-                    foreign |= 1 << (rec[0] & 15);
-                }
-                if foreign >> (rec[0] & 15) & 1 == 1 {
-                    if rec[1] == 2 {
-                        foreign &= !(1 << (rec[0] & 15));
-                    }
-                    continue;
-                }
-                contacts.push(Contact { id: rec[0], phase: rec[1], x: x as u16, y: y as u16 });
+        for rec in &touches {
+            let x = (u16::from_le_bytes([rec[4], rec[5]]) as f32 * sx) as i32 - fx as i32;
+            let y = (u16::from_le_bytes([rec[6], rec[7]]) as f32 * sy) as i32 - fy as i32;
+            // A finger outside the app's frame is not the app's; it is dropped, not pulled to the edge. Nor is one that landed where another window (or a corner of the circle) is in front: the display says, once per contact as it enters.
+            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                continue;
             }
+            if rec[1] == 0 && !mine(display, base, (x + fx as i32) as u16, (y + fy as i32) as u16) {
+                foreign |= 1 << (rec[0] & 15);
+            }
+            if foreign >> (rec[0] & 15) & 1 == 1 {
+                if rec[1] == 2 {
+                    foreign &= !(1 << (rec[0] & 15));
+                }
+                continue;
+            }
+            contacts.push(Contact { id: rec[0], phase: rec[1], x: x as u16, y: y as u16 });
         }
         touched += contacts.len() as u64;
         input(&mut shell, &contacts);
