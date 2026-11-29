@@ -165,7 +165,8 @@ pub struct DefaultChrome<P: Pixel = Argb8> {
     /// Per pixel `HIT_NONE` (0) where nothing claimed it, otherwise the dense `HitId` of what did (the chrome's min / max / close / app-icon, each allocated at construction via [`super::widget::next_id`], or the app's own).
     /// Sized to `width * height` pixels of the current viewport.
     /// The host clears it over each frame's damage before `render` ([`crate::paint::clear_hits`], reached through [`Self::hit_map_mut`]), as it clears the scratch.
-    pub hit_test_map: Vec<HitId>,
+    /// A [`crate::paint::HitMap`], which a host may lend somewhere else for the frame's claims to land (ferros: the display's hit plane, [`Self::hit_map`]); read and written as a slice either way.
+    pub hit_test_map: crate::paint::HitMap,
     /// The chrome's own hits, a layer like its pixels: written by each re-raster, and claimed into [`Self::hit_test_map`] when the chrome layer goes into the frame ([`Self::flatten_chrome_into`]), so the chrome's hits take the same place in the front-to-back order as its pixels.
     /// [`HIT_BLOCK`] marks a pixel outside the window's silhouette, claimed before any button so none takes it, and never claimed into the frame's map.
     chrome_hits: Vec<HitId>,
@@ -302,7 +303,7 @@ impl<P: Pixel> DefaultChrome<P> {
         let app_icon_id = widget::next_id(hit_counter);
         Self {
             group,
-            hit_test_map: alloc::vec![HIT_NONE; map_len],
+            hit_test_map: crate::paint::HitMap::new(viewport.width_px as usize, viewport.height_px as usize),
             chrome_hits: alloc::vec![HIT_NONE; map_len],
             chrome_bbox: None,
             title: title.into(),
@@ -337,7 +338,7 @@ impl<P: Pixel> DefaultChrome<P> {
         );
         self.group.resize(region);
         let map_len = viewport.width_px as usize * viewport.height_px as usize;
-        self.hit_test_map.resize(map_len, HIT_NONE);
+        self.hit_test_map.resize(viewport.width_px as usize, viewport.height_px as usize);
         // The chrome's own hits start empty at the new size; the next re-raster covers the whole viewport (chrome_bbox below goes None).
         self.chrome_hits.clear();
         self.chrome_hits.resize(map_len, HIT_NONE);
@@ -456,7 +457,12 @@ impl<P: Pixel> DefaultChrome<P> {
     /// The hit map, writable, with its size: what an app's [`super::app::FluorApp::hit_test_map`] hands the host, which moves it with a scroll and clears it over the frame's damage before `render`, as it does the scratch. Apps never clear or move it themselves.
     pub fn hit_map_mut(&mut self) -> (&mut [HitId], usize, usize) {
         let (w, h) = self.dims();
-        (&mut self.hit_test_map, w, h)
+        (&mut *self.hit_test_map, w, h)
+    }
+
+    /// The hit map itself, for a host that lends it somewhere else ([`super::app::FluorApp::hit_map`]): the same memory [`Self::hit_map_mut`] hands over.
+    pub fn hit_map(&mut self) -> &mut crate::paint::HitMap {
+        &mut self.hit_test_map
     }
 
     /// Paint the window-perimeter hairline DIRECTLY into the consumer's `target` buffer and (re)carve the window-shape `clip_mask` — the first writer of the frame, run BEFORE the consumer paints any content into `target`.

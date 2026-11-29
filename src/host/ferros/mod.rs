@@ -118,18 +118,29 @@ mod sys {
     }
 }
 
-/// The app's hit plane (ferros docs/HITMAP.md): the display's run, given this process by op 88, that its hit ids go into so the display sees every widget on the glass (the debug view, the accessibility and test lists). A head of `PLANE_HEAD` bytes, its first u32 the plane that goes with the frame shown, then two planes of u16 ids in screen coordinates, `bytes` apart: the next frame's ids go into the one not shown, then the head names it.
+/// The app's hit plane (ferros docs/HITMAP.md): the display's run, given this process by op 88, that its hit ids go into so the display sees every widget on the glass (the debug view, the accessibility and test lists). A head of `PLANE_HEAD` bytes, its first u32 the plane that goes with the frame shown, then two planes of u16 ids in screen coordinates, `bytes` apart: a frame's ids go into the one not shown, then the head names it.
+/// "The plane is the map, written at rest" (owner, 2026-11-28: "no memcopy. also, no hitmap needs drawn whilst a finger is down"): the app's [`crate::paint::HitMap`] is lent the plane itself, the one not shown while a frame that writes ids claims and the one shown between frames, so the claims land where the display reads them and the present only names the plane in the head.
+/// A frame writes ids only at rest: no finger down and no scroll in it (a glide is a run of scroll frames with no finger down); the frames in between claim into the map's own memory, which nobody reads, and what they changed is owed to both planes, drawn and written whole the first frame at rest (`HitRest`).
 struct HitPlane {
     at: u64,
     bytes: usize,
+    /// The panel's width, each plane's stride, and the frame's pixel 0 in a plane (its row times the stride, plus its column).
+    stride: usize,
+    origin: usize,
+    /// Which plane a frame writes and what each lags ([`crate::host::panel::HitRest`]).
+    rest: crate::host::panel::HitRest,
 }
 
 /// The plane's head (ferros payloads/display hit.rs `PLANE_HEAD`).
 const PLANE_HEAD: usize = 64;
 
+/// Op 22's mode byte: the frame's hit ids were written into the plane this show names (ferros payloads/display main.rs `IDS`), so the display reads them into its map with this show's rows; a show without it leaves the display's map as the last show with it did.
+const MODE_IDS: u8 = 1 << 4;
+
 impl HitPlane {
-    /// The display's plane for the surface at `base`: None from a display without op 88 or when it refused (the app then shows as one id, its window, as before).
-    fn ask(display: u64, base: u64) -> Option<HitPlane> {
+    /// The display's plane for the surface at `base`, for a frame `w × h` at (`fx`, `fy`) on a panel `pw` wide: None from a display without op 88 or when it refused (the app then shows as one id, its window, as before).
+    /// Both planes come cleared (the display clears the run before it gives it), so both owe the whole frame.
+    fn ask(display: u64, base: u64, pw: usize, fx: usize, fy: usize, w: usize, h: usize) -> Option<HitPlane> {
         let mut m = [0u8; 9];
         m[0] = 88;
         m[1..9].copy_from_slice(&base.to_le_bytes());
@@ -140,24 +151,31 @@ impl HitPlane {
         let id = u64::from_le_bytes(r[1..9].try_into().unwrap());
         let bytes = u32::from_le_bytes(r[9..13].try_into().unwrap()) as usize;
         let (at, _) = sys::share_view(id)?;
-        Some(HitPlane { at, bytes })
+        Some(HitPlane { at, bytes, stride: pw, origin: fy * pw + fx, rest: crate::host::panel::HitRest::new(w, h) })
     }
 
-    /// The app's map (`map`, `mw` by `mh`, frame-local) into the plane not shown, at the frame's place (`fx`, `fy`) on a panel `pw` wide, then named in the head as the one that goes with the frame about to be shown.
-    fn write(&self, map: &[crate::paint::HitId], mw: usize, mh: usize, w: usize, h: usize, pw: usize, fx: usize, fy: usize) {
-        // SAFETY: the head's first word, the display's run given this process; only this thread writes it.
-        let shown = unsafe { core::ptr::read_volatile(self.at as *const u32) } as usize & 1;
-        let next = 1 - shown;
-        let dst = (self.at as usize + PLANE_HEAD + next * self.bytes) as *mut u16;
-        // WHY the bounds: the map's size is the app's own; rows or columns past the frame would land past the frame's place on the plane, and past the plane at the panel's edge.
-        let (cw, ch) = (mw.min(w), mh.min(h));
-        for y in 0..ch {
-            // SAFETY: row fy + y of a plane the panel's size, columns fx..fx + cw, inside the frame's place (cw <= w, ch <= h, and the frame fits the panel, `run_app_with`).
-            unsafe { core::ptr::copy_nonoverlapping(map[y * mw..y * mw + cw].as_ptr(), dst.add((fy + y) * pw + fx), cw) };
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        // SAFETY: as above.
-        unsafe { core::ptr::write_volatile(self.at as *mut u32, next as u32) };
+    /// The plane that goes with the frame shown (the head's first word).
+    fn shown(&self) -> usize {
+        // SAFETY: the head's first word, the display's run given this process; only this process's frame loop writes it.
+        unsafe { core::ptr::read_volatile(self.at as *const u32) as usize & 1 }
+    }
+
+    /// Plane `p`'s first id.
+    fn plane(&self, p: usize) -> *mut HitId {
+        (self.at as usize + PLANE_HEAD + p * self.bytes) as *mut HitId
+    }
+
+    /// The map lent plane `p` at the frame's origin; false when the frame is not as wide as the plane's rows ([`crate::paint::HitMap::lend`]).
+    fn lend(&self, map: &mut crate::paint::HitMap, p: usize) -> bool {
+        // SAFETY: plane `p` of the run the display gave this process, the panel's size, so the frame's rows at its origin lie inside it (the frame fits the panel, `run_app_with`); nothing else here holds a reference into it.
+        unsafe { map.lend(self.plane(p), self.stride, self.origin) }
+    }
+
+    /// Plane `p` named in the head as the one that goes with the frame about to be shown, after every id of it is written (the release fence: the display reads the head, then the plane).
+    fn flip(&self, p: usize) {
+        core::sync::atomic::fence(Ordering::Release);
+        // SAFETY: as `shown`.
+        unsafe { core::ptr::write_volatile(self.at as *mut u32, p as u32) };
     }
 }
 
@@ -227,6 +245,8 @@ const EV_INSET: u8 = 7;
 /// The window's safe area (ferros WINDOWS.md "Drawn under the controls"): its payload `SAFE_BYTES`, the app's circle in the window's own pixels (centre x and y as i32, the radius as u32, each in 256ths of a pixel, little-endian), then a byte: bit 0 the glass outside the circle above its centre is the system's, bit 1 below it.
 const EV_SAFE: u8 = 8;
 const SAFE_BYTES: usize = 13;
+/// The display asks for the window's hit ids now (ferros docs/HITMAP.md "A second finger is drawn on demand"): the next frame writes them whatever is moving, and its show says so (`MODE_IDS`). A payload kind with no bytes, so a host that does not know it steps over it.
+const EV_IDS: u8 = 9;
 /// Kinds from this one up carry a payload, its length in the low byte; the payloads follow the reply's events, in their order.
 const PAYLOAD_KINDS: u8 = 6;
 /// The most bytes one payload holds, and so the longest reply: the head, the events, every payload at its longest.
@@ -292,6 +312,8 @@ struct BellState {
     safe: Option<SafeArea>,
     /// The display's bake changed since the last take (`EV_BAKE`).
     bake: bool,
+    /// The display asked for the window's hit ids since the last take (`EV_IDS`).
+    ids: bool,
     /// A show failed: the display that took it ended (the kernel fails the calls a server that ended had taken).
     /// Set by the frame loop, cleared by the watch's next answer, which comes from the display after it (ferros WINDOWS.md "A display started again"); meanwhile the window is held behind.
     /// Not taken: it stands until a display answers.
@@ -311,6 +333,7 @@ struct Rung {
     inset: Option<u16>,
     safe: Option<SafeArea>,
     bake: bool,
+    ids: bool,
     lost: bool,
     gone: bool,
     touches: Vec<[u8; TOUCH_RECORD]>,
@@ -350,7 +373,7 @@ impl Bell {
         if !touches.is_empty() {
             self.cv.notify_all();
         }
-        Rung { behind: s.behind, typed: core::mem::take(&mut s.typed), inset: s.inset.take(), safe: s.safe.take(), bake: core::mem::take(&mut s.bake), lost: s.lost, gone: s.gone, touches }
+        Rung { behind: s.behind, typed: core::mem::take(&mut s.typed), inset: s.inset.take(), safe: s.safe.take(), bake: core::mem::take(&mut s.bake), ids: core::mem::take(&mut s.ids), lost: s.lost, gone: s.gone, touches }
     }
 
     /// The touch thread's records, for the frame loop: kept while the window is in front, dropped while it is behind or held behind on a lost display (they were made on another window).
@@ -449,6 +472,7 @@ fn watch_events(display: u64, base: u64, bell: &Bell) {
                 match (kind, payload) {
                     (EV_KEY, _) => s.typed.push(Typed::Key(low)),
                     (EV_BAKE, _) => s.bake = true,
+                    (EV_IDS, _) => s.ids = true,
                     // Text that is not UTF-8 is no text: dropped, never repaired into something the keyboard did not type.
                     (EV_TEXT, Some(b)) => {
                         if let Ok(t) = core::str::from_utf8(b) {
@@ -623,6 +647,12 @@ pub struct FerrosShell<A: FluorApp<P>, P: PanelPixel = Argb8> {
     surfaces: (u64, u64),
     /// The rects of each surface (content, chrome) the last present wrote, in its own pixels: where their coverage tiles are classed again.
     written: (Vec<PixelRect>, Vec<PixelRect>),
+    /// The display's hit plane, the app's map lent it (`HitPlane`, ferros docs/HITMAP.md "The plane is the map"); None without one (a display without op 88, an app that hands no `HitMap`, a frame narrower than the panel): the app's map is its own, moved and cleared every frame as on the other hosts.
+    plane: Option<HitPlane>,
+    /// The next frame writes ids whatever is moving: a second finger landed on a stale map, or the display asked (`EV_IDS`).
+    ids_wanted: bool,
+    /// The plane the frame just drawn wrote its ids into, for the present to name (`hits_shown`); None for a frame that wrote none.
+    ids_into: Option<usize>,
 }
 
 impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
@@ -680,6 +710,9 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
             layers: None,
             surfaces: (0, 0),
             written: (Vec::new(), Vec::new()),
+            plane: None,
+            ids_wanted: false,
+            ids_into: None,
         };
         shell.with_context(|app, ctx| app.init(ctx));
         shell.with_context(|app, ctx| app.on_resize(width, height, ctx));
@@ -862,6 +895,52 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
         self.app.wants_keyboard()
     }
 
+    /// The display's hit plane taken (`HitPlane::ask`): the app's map lent the plane shown, so from here on its claims land in the display's plane with no copy (ferros docs/HITMAP.md "The plane is the map").
+    /// Not taken when the app hands no `HitMap` (`FluorApp::hit_map`) or its frame is narrower than the panel (a lent map's rows are the plane's): the app keeps its own map and the display sees its window as one id, as before op 88. Said on the console either way.
+    fn take_plane(&mut self, p: HitPlane) {
+        let Some(map) = self.app.hit_map() else {
+            println!("fluor: the display gave a hit plane, but the app hands no HitMap (FluorApp::hit_map): its window is one id on the display's map");
+            return;
+        };
+        if !p.lend(map, p.shown()) {
+            println!("fluor: the display gave a hit plane, but the frame is narrower than the panel: its window is one id on the display's map");
+            return;
+        }
+        println!("fluor: the hit ids are claimed into the display's plane, written at rest only");
+        self.plane = Some(p);
+    }
+
+    /// Whether any finger is on the glass for this window: the pointer's, or either of a pinch's.
+    fn fingers_down(&self) -> bool {
+        self.finger.is_some() || self.pinch.iter().any(Option::is_some)
+    }
+
+    /// The plane shown misses ids of frames drawn since it was written (`HitRest::stale`); never without a plane, whose map is written every frame.
+    fn hits_stale(&self) -> bool {
+        self.plane.as_ref().is_some_and(|p| p.rest.stale)
+    }
+
+    /// The display asked for this window's ids (`EV_IDS`): the next frame writes them.
+    pub fn want_ids(&mut self) {
+        if self.plane.is_some() {
+            self.ids_wanted = true;
+            self.window.mark_dirty();
+        }
+    }
+
+    /// After the present: the plane this frame's ids went into named in the head (`HitPlane::flip`), then the map lent the plane shown, which the pointer and the app read between frames. True when this frame wrote ids: its show says so (`MODE_IDS`).
+    fn hits_shown(&mut self) -> bool {
+        let Some(p) = self.plane.as_ref() else { return false };
+        let into = self.ids_into.take();
+        if let Some(b) = into {
+            p.flip(b);
+        }
+        if let Some(map) = self.app.hit_map() {
+            p.lend(map, p.shown());
+        }
+        into.is_some()
+    }
+
     /// Tick the app and, when anything is dirty, render into the scratch buffer. True when a frame was drawn.
     pub fn draw(&mut self) -> bool {
         // Behind or in front as the display says now, before anything is laid out (`follow_bell`).
@@ -878,7 +957,10 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
         if self.behind {
             return false;
         }
-        if !self.window.take_dirty() {
+        // With a hit plane, ids owed at rest are a frame of their own though nothing else changed (ferros docs/HITMAP.md "The plane is the map, written at rest"): the plane shown is stale and no finger is down (the lift's pass, or the first pass after a glide's last scroll frame), or the ids are wanted now (`ids_wanted`).
+        let dirty = self.window.take_dirty();
+        let owed = self.hits_stale() && (!self.fingers_down() || self.ids_wanted);
+        if !dirty && !owed {
             return false;
         }
         let (win_w, win_h) = (self.viewport.width_px as usize, self.viewport.height_px as usize);
@@ -889,8 +971,19 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
         // The app's damage as the rects it named, cut at the frame; their bounding box is the render's clip.
         // None from the app is nothing changed, so nothing is drawn (`panel::frame_rects`): a wake that changed nothing on screen is not a frame.
         let whole = crate::canvas::DamageRects::one(viewport_rect);
-        let app_rects = if forced { None } else { crate::host::app::app_damage(&mut self.app, self.viewport) };
-        let rects = crate::host::panel::frame_rects(forced, app_rects, win_w, win_h);
+        let app_rects = if forced || !dirty { None } else { crate::host::app::app_damage(&mut self.app, self.viewport) };
+        let app_rects = crate::host::panel::frame_rects(forced, app_rects, win_w, win_h);
+        // The app's scroll hint, taken unless the frame is drawn whole as one rect: a hint's frame may name rects whose box is the whole frame (a scrolling pane with fixed bands above and below it drawn again, photon 2026-11-21), and the pane between them is still only moved.
+        // Until 2026-11-21 it was taken only when the box was not the whole frame, so such a frame moved nothing while its rects left the pane unconverted (the Pro: no conversation scroll frame took it).
+        // A frame with nothing of the app's to draw (ids owed alone) asks for none.
+        let hint = if !app_rects.as_slice().is_empty() && app_rects.as_slice() != [viewport_rect] { self.app.scroll_hint(self.viewport) } else { None };
+        // Whether this frame writes ids, and into which plane: the one not shown, at rest only (no finger down, no scroll: a glide is scroll frames with no finger down), or when they are wanted now; a frame that writes a plane also draws what that plane owes, as one box with the app's rects (rects that overlapped would be drawn twice), so it comes out whole.
+        let fingers = self.fingers_down();
+        let ids_into = self.plane.as_ref().and_then(|p| p.rest.writes(p.shown(), fingers, hint.is_some(), self.ids_wanted));
+        let rects = match &self.plane {
+            Some(p) => p.rest.rects(ids_into, app_rects, win_w, win_h),
+            None => app_rects,
+        };
         let damage_clip = rects.bbox();
         if forced {
             self.forced_whole += 1;
@@ -908,36 +1001,57 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
         self.app_bakes = false;
         self.bucket = 1;
         let t0 = sys::now();
-        // The app's scroll hint, taken unless the frame is drawn whole as one rect: a hint's frame may name rects whose box is the whole frame (a scrolling pane with fixed bands above and below it drawn again, photon 2026-11-21), and the pane between them is still only moved.
-        // Until 2026-11-21 it was taken only when the box was not the whole frame, so such a frame moved nothing while its rects left the pane unconverted (the Pro: no conversation scroll frame took it).
+        // The scroll hint taken above, applied: the scratch (and the surface at present) moved by it.
         let mut scroll = None;
-        if rects.as_slice() != [viewport_rect] {
-            if let Some((rect, dy)) = self.app.scroll_hint(self.viewport) {
-                scroll = Some((rect, dy));
-                self.bucket = 0;
-                // A scroll that moves the whole pane out (nothing of it survives the move) is converted whole, as before; otherwise the surface is moved the same rows and only the damage converted.
-                if surface_is_scratch && (dy.unsigned_abs() as usize) < rect.height() {
-                    self.shift = Some((rect, dy));
-                    // The scratch is moved too unless the app never reads it outside the damage (`FluorApp::scratch_unread_outside_damage`): then only the surface, which the present converts the damage into, needs the moved pane.
-                    if !self.app.scratch_unread_outside_damage() {
-                        crate::paint::scroll_copy_rect(&mut self.scratch, win_w, win_h, rect.x0, rect.y0, rect.x1, rect.y1, dy);
-                    }
-                } else {
+        if let Some((rect, dy)) = hint {
+            scroll = Some((rect, dy));
+            self.bucket = 0;
+            // A scroll that moves the whole pane out (nothing of it survives the move) is converted whole, as before; otherwise the surface is moved the same rows and only the damage converted.
+            if surface_is_scratch && (dy.unsigned_abs() as usize) < rect.height() {
+                self.shift = Some((rect, dy));
+                // The scratch is moved too unless the app never reads it outside the damage (`FluorApp::scratch_unread_outside_damage`): then only the surface, which the present converts the damage into, needs the moved pane.
+                if !self.app.scratch_unread_outside_damage() {
                     crate::paint::scroll_copy_rect(&mut self.scratch, win_w, win_h, rect.x0, rect.y0, rect.x1, rect.y1, dy);
-                    self.changed = crate::canvas::DamageRects::one(damage_clip.union(rect));
                 }
-                self.hinted += 1;
+            } else {
+                crate::paint::scroll_copy_rect(&mut self.scratch, win_w, win_h, rect.x0, rect.y0, rect.x1, rect.y1, dy);
+                self.changed = crate::canvas::DamageRects::one(damage_clip.union(rect));
             }
+            self.hinted += 1;
         }
         // The hit map's frame boundary is the scratch's, on every path below (the app's own frame, its baked one, the scratch): moved with the same scroll, then cleared over the same rects, so the frame starts with an empty map there and only claims, front to back.
-        if let Some((map, hw, hh)) = self.app.hit_test_map() {
-            if let Some((rect, dy)) = scroll {
-                crate::paint::scroll_hits(map, hw, hh, rect, dy);
+        // With a hit plane: a frame that writes ids claims into the plane not shown, cleared over its rects (it has no scroll to move it by); a frame that writes none claims into the map's own memory, which nobody reads, nothing moved or cleared, and what it changed is owed to both planes.
+        match (&mut self.plane, ids_into) {
+            (Some(p), Some(b)) => {
+                if let Some(map) = self.app.hit_map() {
+                    p.lend(map, b);
+                    let (hw, hh) = map.size();
+                    for &r in rects.as_slice() {
+                        crate::paint::clear_hits(map, hw, hh, r);
+                    }
+                }
+                p.rest.drawn(Some(b), app_rects.bbox(), rects.bbox());
+                self.ids_wanted = false;
             }
-            for &r in rects.as_slice() {
-                crate::paint::clear_hits(map, hw, hh, r);
+            (Some(p), None) => {
+                if let Some(map) = self.app.hit_map() {
+                    map.own();
+                }
+                let moved = scroll.map_or(PixelRect::empty(), |(r, _)| r);
+                p.rest.drawn(None, app_rects.bbox(), rects.bbox().union(moved));
+            }
+            (None, _) => {
+                if let Some((map, hw, hh)) = self.app.hit_test_map() {
+                    if let Some((rect, dy)) = scroll {
+                        crate::paint::scroll_hits(map, hw, hh, rect, dy);
+                    }
+                    for &r in rects.as_slice() {
+                        crate::paint::clear_hits(map, hw, hh, r);
+                    }
+                }
             }
         }
+        self.ids_into = ids_into;
         let t_moved = sys::now();
         self.pending_damage.clear();
         // A frame the app made itself (its GPU's layer): the scratch is neither cleared nor drawn, and the present takes the app's frame whole.
@@ -1156,6 +1270,10 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
                     self.on_pointer(&[FEvent::CursorMoved { x, y }, FEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left }]);
                 }
                 (0, Some(_)) if !self.pinch_muted => {
+                    // A second finger on a stale map (ferros docs/HITMAP.md "A second finger is drawn on demand"): the ids are written the next frame whatever moves, so the display's map says what both fingers are on one frame late.
+                    if self.hits_stale() {
+                        self.ids_wanted = true;
+                    }
                     self.pinch[1] = Some((c.id, x, y));
                     self.pinch_muted = true;
                     self.on_pointer(&[FEvent::CursorLeft]);
@@ -1243,7 +1361,9 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
             }
             match ev {
                 FEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                    let hit = self.hit_under_cursor();
+                    // A down on a stale map is a glide's (the lift's own pass writes the ids when nothing glides): it stops the glide and presses nothing, so the map from before the glide never fires the widget that was under the finger then (ferros docs/HITMAP.md: "tap stops the glide").
+                    // The app still hears the press, which is what stops its glide; the move and the lift after are measured against the map the down found, as nothing new is written while a finger is down.
+                    let hit = if self.hits_stale() { HIT_NONE } else { self.hit_under_cursor() };
                     self.pointer.on_down(hit);
                     self.touch_down = true;
                     self.touch_last_x = self.cursor_x;
@@ -1427,8 +1547,8 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
     }
     // The whole screen: an app's surface is a full panel, and the window covers the frame's part of it.
     let surface = unsafe { core::slice::from_raw_parts_mut(base as *mut u64, pw * ph) };
-    // Its hit plane, asked once (ferros docs/HITMAP.md): the app's ids beside its pixels, for the display to see each widget.
-    let plane = HitPlane::ask(display, base);
+    // Its hit plane, asked once (ferros docs/HITMAP.md): the app's ids beside its pixels, for the display to see each widget, the app's map lent it once the shell is up.
+    let plane = HitPlane::ask(display, base, pw, fx, fy, w, h);
     // The touch panel's coordinate range, scaled to the panel's pixels.
     let (sx, sy) = if sys::call(touch, &[2], &mut r) >= 4 {
         let (xm, ym) = (u16::from_le_bytes([r[0], r[1]]) as f32, u16::from_le_bytes([r[2], r[3]]) as f32);
@@ -1442,6 +1562,9 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
     println!("fluor: ferros host up, a {w} x {h} frame at ({fx}, {fy}) on a {pw} x {ph} panel; {}", if ring_ok { "a scroll moves the pane's ring, not its pixels" } else { "the display reads no ring: a scroll moves the pane" });
     let mut shell = FerrosShell::new(app, w as u32, h as u32, ru);
     shell.ring_ok = ring_ok;
+    if let Some(p) = plane {
+        shell.take_plane(p);
+    }
     // The window's events (behind, in front, keys) on a thread of their own, the display's op 62 held there. None spawned: the window never hears them, and runs as before.
     let bell = shell.bell.clone();
     {
@@ -1520,7 +1643,7 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             (t_draw, t_present, t_show, t_max, n_frames) = (0, 0, 0, 0, 0);
         }
         // What the display said of this window since the last pass (`watch`): behind or in front, the keys and text it handed over, the keyboard's place, and whether its bake changed (a brightness change: the bake asked again, and the next frame drawn and baked whole).
-        let Rung { behind: now_behind, typed, inset, safe, bake: rebake, lost, gone, touches } = bell.take();
+        let Rung { behind: now_behind, typed, inset, safe, bake: rebake, ids, lost, gone, touches } = bell.take();
         // A display that took a show ended, and none answers this window any more (the watch has ended): nothing will ever show it again.
         if lost && gone {
             return Err(String::from("the display ended, and none answers this window"));
@@ -1541,6 +1664,9 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             bake = ask_bake(display);
             shell.full_next = true;
             shell.window.mark_dirty();
+        }
+        if ids {
+            shell.want_ids();
         }
         if now_behind != behind {
             behind = now_behind;
@@ -1611,11 +1737,8 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
         if shell.draw() {
             let t_drawn = sys::now();
             shell.present(surface, pw, fx, fy, bake.as_deref());
-            if let Some(p) = &plane {
-                if let Some((map, mw, mh)) = shell.app.hit_test_map() {
-                    p.write(map, mw, mh, w, h, pw, fx, fy);
-                }
-            }
+            // The plane this frame's ids went into named in the head, nothing copied (ferros docs/HITMAP.md "The plane is the map"); the show says whether it wrote any.
+            let ids_written = shell.hits_shown();
             let t_presented = sys::now();
             // The window (ferros WINDOWS.md): the frame's part of the screen, this surface, the app level, and what its pixels are (`PanelPixel::FORMAT`: at 16 bits fluor's own, which the display decodes).
             // An opaque app (`FluorApp::opaque`) says so in the mode byte: the display then never reads what the window covers (ferros_sys `window::show_full`, mode bit 3).
@@ -1640,7 +1763,7 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             m[21..23].copy_from_slice(&((fy + c.y0) as u16).to_le_bytes());
             m[23..25].copy_from_slice(&(c.width() as u16).to_le_bytes());
             m[25..27].copy_from_slice(&(c.height() as u16).to_le_bytes());
-            m[27] = if opaque { 8 } else { 0 };
+            m[27] = (if opaque { 8 } else { 0 }) | (if ids_written { MODE_IDS } else { 0 });
             if let Some(b) = own {
                 m[28..36].copy_from_slice(&b.to_le_bytes());
             }

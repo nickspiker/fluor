@@ -292,6 +292,117 @@ pub const HIT_NONE: HitId = 0;
 /// The allocator ([`crate::host::widget::next_id`]) never hands it out.
 pub const HIT_BLOCK: HitId = HitId::MAX;
 
+/// A frame's hit map: a [`HitId`] a pixel of a `w × h` frame, row y at `y * w`, read and written as a slice of them (it derefs to one, so every rasterizer that takes `&mut [HitId]` takes it as it is).
+/// Its memory is its own, or lent: a run of someone else's memory, named by a base, a stride and the frame's origin in it (ferros docs/HITMAP.md "The plane is the map", owner 2026-11-28: "no memcopy"), so the frame's claims land where that someone reads them and nothing is copied after.
+/// The desktop and Android hosts never lend it; the ferros host lends it the display's hit plane when the display gave one, the plane not shown while a frame claims and the plane shown between frames.
+/// While lent, its own memory is where a frame's claims go when they are to be written nowhere (the ferros host's hit channel off while a finger is down or a glide runs): nobody reads it then.
+#[derive(Default)]
+pub struct HitMap {
+    own: alloc::vec::Vec<HitId>,
+    w: usize,
+    h: usize,
+    /// The lent run's pixel 0 (the frame's origin in it) as an address, 0 while the map is its own memory.
+    /// An address and not a pointer, so a map moves between threads as a `Vec` does; only `lend`'s caller makes it one, under that call's contract.
+    lent: usize,
+}
+
+impl HitMap {
+    /// A `w × h` map in its own memory, every pixel [`HIT_NONE`].
+    pub fn new(w: usize, h: usize) -> Self {
+        Self { own: alloc::vec![HIT_NONE; w * h], w, h, lent: 0 }
+    }
+
+    /// Its width and height.
+    pub fn size(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
+    /// Its own memory at a new size, what it held kept where the index still reaches and [`HIT_NONE`] where it grew, as a `Vec` resizes.
+    /// A lend made for another size ends (its run was laid out for the old one): the lender lends again at the new size or the map stays its own.
+    pub fn resize(&mut self, w: usize, h: usize) {
+        if (w, h) != (self.w, self.h) {
+            self.lent = 0;
+        }
+        self.own.resize(w * h, HIT_NONE);
+        (self.w, self.h) = (w, h);
+    }
+
+    /// The map lent a run of someone else's memory: pixel (x, y) of the frame at `base + origin + y * stride + x`.
+    /// Every rasterizer indexes a hit map as `y * w + x`, the frame's own width, so a run whose stride is not the frame's width cannot be lent (false, the map stays as it was): a frame as wide as the run's rows is what is lent (the ferros host's frame as wide as the panel).
+    /// # Safety
+    /// `[base + origin, base + origin + stride * h)` is writable memory of `HitId`s that nothing else in this process reads or writes thru a Rust reference while it stays lent (until the next `lend`, [`Self::own`] or a resize to another size).
+    pub unsafe fn lend(&mut self, base: *mut HitId, stride: usize, origin: usize) -> bool {
+        if stride != self.w {
+            return false;
+        }
+        self.lent = unsafe { base.add(origin) } as usize;
+        true
+    }
+
+    /// The map back in its own memory.
+    pub fn own(&mut self) {
+        self.lent = 0;
+    }
+
+    /// Whether it is lent now.
+    pub fn is_lent(&self) -> bool {
+        self.lent != 0
+    }
+}
+
+impl core::ops::Deref for HitMap {
+    type Target = [HitId];
+    fn deref(&self) -> &[HitId] {
+        if self.lent == 0 {
+            return &self.own;
+        }
+        // SAFETY: `lend`'s contract: w × h ids from the lent address (its stride is w), read by nothing else while lent.
+        unsafe { core::slice::from_raw_parts(self.lent as *const HitId, self.w * self.h) }
+    }
+}
+
+impl core::ops::DerefMut for HitMap {
+    fn deref_mut(&mut self) -> &mut [HitId] {
+        if self.lent == 0 {
+            return &mut self.own;
+        }
+        // SAFETY: as `deref`, and `&mut self` makes this the one reference thru the map.
+        unsafe { core::slice::from_raw_parts_mut(self.lent as *mut HitId, self.w * self.h) }
+    }
+}
+
+#[cfg(test)]
+mod hit_map_tests {
+    use super::*;
+
+    /// A lent map's claims land in the lent run at the frame's origin, rows a stride apart, and nothing lands in its own memory; back in its own memory it reads what it held there.
+    /// A run whose rows are not the frame's width is refused, and a resize to another size ends the lend.
+    #[test]
+    fn a_lent_map_claims_into_the_run() {
+        let (w, h) = (8usize, 4usize);
+        let mut map = HitMap::new(w, h);
+        claim_hits(&mut map[0..w], 3);
+        // A run two frames' rows taller, the frame one row down in it.
+        let mut run = alloc::vec![HIT_NONE; w * (h + 2)];
+        assert!(!unsafe { map.lend(run.as_mut_ptr(), w + 1, w) }, "a stride other than the frame's width");
+        assert!(!map.is_lent());
+        assert!(unsafe { map.lend(run.as_mut_ptr(), w, w) });
+        assert!(map.is_lent() && map[0] == HIT_NONE, "the lent map reads the run, not its own memory");
+        claim_hits(&mut map[w..2 * w], 7);
+        claim_hit(&mut map[0], 9);
+        map.own();
+        assert_eq!(map[0], 3, "its own memory kept what it held");
+        assert!(map[w..2 * w].iter().all(|&i| i == HIT_NONE), "no claim landed in its own memory");
+        assert_eq!(run[w], 9, "the claim at (0, 0) landed at the origin");
+        assert!(run[2 * w..3 * w].iter().all(|&i| i == 7), "row 1 landed one stride past the origin");
+        assert!(unsafe { map.lend(run.as_mut_ptr(), w, w) });
+        map.resize(w, h);
+        assert!(map.is_lent(), "a resize to the same size keeps the lend");
+        map.resize(w, h + 1);
+        assert!(!map.is_lent() && map.len() == w * (h + 1), "a resize to another size ends it");
+    }
+}
+
 /// Claim one hit-map pixel for `id`: the hit map's half of front to back (AGENT.md, "Compositing: Front to Back").
 /// The frontmost thing claims its pixels first and a pixel already claimed is never written again, so whatever is frontmost on screen takes the click, exactly as the pixel kernels' opaque early-out keeps the front pixel.
 /// The map starts the frame empty over what is redrawn: the host clears it ([`clear_hits`]) where it clears the scratch.

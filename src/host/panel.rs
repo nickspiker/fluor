@@ -42,6 +42,55 @@ pub(crate) fn frame_rects(forced: bool, app: Option<crate::canvas::DamageRects>,
     }
 }
 
+/// The hit ids written at rest (ferros docs/HITMAP.md "The plane is the map, written at rest", owner 2026-11-28: "no hitmap needs drawn whilst a finger is down ... Same with glide to stop"): which of the display's two hit planes a frame writes, what it must draw to write it whole, and what each plane lags. Pure bookkeeping, kept apart from the ferros host's syscalls so it is tested on every host.
+/// A frame writes ids into the plane not shown only at rest: no finger down and no scroll in the frame (a glide is a run of scroll frames with no finger down), unless they are wanted now (a second finger on a stale map, the display's ask). A frame that writes none claims into memory nobody reads, and what it changed is owed to both planes.
+/// No id is ever copied: a plane catches up by being drawn, the frame that writes it drawing what it owes as well as the app's own damage, so each plane comes out as a whole frame's claims would leave it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HitRest {
+    /// Per plane, the box of the frame where its ids lag the frame's pixels: frames that wrote no ids, and what the other plane's writes changed since its own last.
+    pub(crate) owed: [crate::canvas::PixelRect; 2],
+    /// The plane shown misses ids of a frame drawn since it was written: a down that lands now finds it stale.
+    pub(crate) stale: bool,
+}
+
+impl HitRest {
+    /// Two planes that hold nothing yet (the display clears them before it gives them): both owe the whole `w × h` frame, and the map is stale until the first frame at rest.
+    pub(crate) fn new(w: usize, h: usize) -> Self {
+        let whole = crate::canvas::PixelRect::new(0, 0, w, h);
+        Self { owed: [whole; 2], stale: true }
+    }
+
+    /// The plane this frame writes ids into, `shown` being the one the display shows now: the other, when nothing moves in the frame (`fingers` down, a `scrolled` frame) or the ids are `wanted` now and it does not scroll (a plane that is two frames behind cannot be moved by a scroll: it is drawn instead, at the next frame that does not scroll); None for a frame that writes none.
+    pub(crate) fn writes(&self, shown: usize, fingers: bool, scrolled: bool, wanted: bool) -> Option<usize> {
+        (!scrolled && (!fingers || wanted)).then_some(1 - shown)
+    }
+
+    /// The rects the frame draws: the app's (`app`, cut at the `w × h` frame), and with a plane to write, what that plane owes as well, as one box with them (overlapping rects would be drawn twice).
+    pub(crate) fn rects(&self, into: Option<usize>, app: crate::canvas::DamageRects, w: usize, h: usize) -> crate::canvas::DamageRects {
+        match into {
+            Some(b) if !self.owed[b].is_empty() => crate::canvas::DamageRects::one(app.bbox().union(self.owed[b])).cut(w, h),
+            _ => app,
+        }
+    }
+
+    /// The frame drawn: `app` the box of the app's own damage, `changed` everything its pixels changed (its rects, and a scroll's pane). A plane written is whole, and the other owes what the app changed; with none written both owe what changed, and the plane shown is stale.
+    pub(crate) fn drawn(&mut self, into: Option<usize>, app: crate::canvas::PixelRect, changed: crate::canvas::PixelRect) {
+        match into {
+            Some(b) => {
+                self.owed[b] = crate::canvas::PixelRect::empty();
+                self.owed[1 - b] = self.owed[1 - b].union(app);
+                self.stale = false;
+            }
+            None => {
+                for o in self.owed.iter_mut() {
+                    *o = o.union(changed);
+                }
+                self.stale = true;
+            }
+        }
+    }
+}
+
 /// The app scale set while a window is behind: only the ru from before the first set is held, so the app hears the whole change once, in front, as one factor (the ferros host's `set_zoom` and `set_behind`).
 #[derive(Default)]
 pub(crate) struct OwedZoom {
@@ -330,6 +379,77 @@ impl PanelPixel for G2t16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hit planes written at rest (`HitRest`) come out whole with no copy: after every frame that writes ids the plane it names holds exactly what the frame's ids are, through frames with a finger down, scroll frames (a glide), ids wanted with fingers down, and the frames at rest between them; and no frame writes ids while it scrolls, or while a finger is down unless they are wanted.
+    /// The frame's ids change only where its pixels do (the app's rects and a scroll's pane), as the claims follow the pixels.
+    #[test]
+    fn hit_planes_written_at_rest_are_whole() {
+        use crate::canvas::{DamageRects, PixelRect};
+        let (w, h) = (16usize, 12usize);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut truth = alloc::vec![0u16; w * h];
+        let mut planes = [alloc::vec![0u16; w * h], alloc::vec![0u16; w * h]];
+        let mut shown = 0usize;
+        let mut rest = HitRest::new(w, h);
+        let (mut written, mut skipped) = (0, 0);
+        for t in 1..(1u16 << 11) {
+            let fingers = next(3) == 0;
+            let wanted = next(8) == 0;
+            // The app's damage: a random rect, or none (a pass with nothing of the app's, where only owed ids can make a frame).
+            let app = if next(4) == 0 {
+                PixelRect::empty()
+            } else {
+                let (x0, y0) = (next(w), next(h));
+                PixelRect::new(x0, y0, x0 + 1 + next(w - x0), y0 + 1 + next(h - y0))
+            };
+            let scrolled = !app.is_empty() && next(3) == 0;
+            let pane = if scrolled { PixelRect::new(0, 2, w, h - 2) } else { PixelRect::empty() };
+            // As the ferros host's draw: a pass draws when the app is dirty, or ids are owed at rest or wanted.
+            if app.is_empty() && !(rest.stale && (!fingers || wanted)) {
+                skipped += 1;
+                continue;
+            }
+            let into = rest.writes(shown, fingers, scrolled, wanted);
+            assert!(into.is_none() || (!scrolled && (!fingers || wanted)), "ids written while moving at frame {t}");
+            let rects = rest.rects(into, DamageRects::one(app), w, h);
+            if rects.as_slice().is_empty() {
+                skipped += 1;
+                continue;
+            }
+            // The frame's ids change where its pixels do: the app's rect and the scrolled pane.
+            let moved = app.union(pane);
+            for y in moved.y0..moved.y1 {
+                truth[y * w + moved.x0..y * w + moved.x1].fill(t);
+            }
+            let changed = rects.bbox().union(pane);
+            // The frame's claims: cleared over its rects, then claimed there, into the plane it writes (or into memory nobody reads).
+            if let Some(b) = into {
+                for r in rects.as_slice() {
+                    for y in r.y0..r.y1 {
+                        for x in r.x0..r.x1 {
+                            planes[b][y * w + x] = truth[y * w + x];
+                        }
+                    }
+                }
+            }
+            rest.drawn(into, app, changed);
+            if let Some(b) = into {
+                shown = b;
+                written += 1;
+                assert_eq!(planes[shown], truth, "the plane written at frame {t} is not whole");
+            }
+            if !rest.stale {
+                assert_eq!(planes[shown], truth, "the plane shown at frame {t} is said current but is not");
+            }
+        }
+        assert!(written > 1 << 6 && skipped > 1 << 4, "the walk took too few of each kind: {written} written, {skipped} skipped");
+    }
 
     /// 16-bit `g2t` code to the display's gamma-2 Q14 working value: `16384 × atanh(c / 65536)`, every code, 128 KiB built once: the display's own `G2T16_Q14`, kept here as the reference its decode is held to.
     /// The display's channel stops at 65535 (4.0, 16× white light); codes above `tanh(4) × 2¹⁶` (65 457 up, 22× to 34.7× white) saturate there.

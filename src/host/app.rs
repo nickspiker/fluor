@@ -959,6 +959,13 @@ pub trait FluorApp<P: crate::pixel::Pixel = crate::pixel::Argb8> {
         None
     }
 
+    /// The same map as [`Self::hit_test_map`], as the [`crate::paint::HitMap`] holding it, for a host that has somewhere else for the frame's claims to land: the ferros host lends it the display's hit plane (ferros docs/HITMAP.md "The plane is the map"), so the display reads the app's ids with no copy. With a [`super::chrome_widget::DefaultChrome`] it is `Some(self.chrome.hit_map())`.
+    /// While it is lent the ferros host writes ids at rest only (no finger down, no scroll): the frames in between claim into the map's own memory, which nobody reads, and between frames the map is the plane shown, so the app reads what the display reads.
+    /// Default `None`: the host keeps to [`Self::hit_test_map`], the app's own memory, as every host did before.
+    fn hit_map(&mut self) -> Option<&mut crate::paint::HitMap> {
+        None
+    }
+
     /// Does the host keep its built-in zoom chords — Ctrl/Cmd + `=` `+` `-` `0` and Ctrl/Cmd +
     /// scroll? Default yes, which is right for an app whose content fluor itself scales.
     ///
