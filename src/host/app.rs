@@ -2485,12 +2485,12 @@ impl<A: FluorApp<P>, P: Finalize> DesktopShell<A, P> {
                 surface.resize(w, h).expect("softbuffer Surface::resize");
             }
         }
-        // Match the persistent buffer to the new backing geometry; new pixels start at 0 which is fine — the next finalize populates them (composite's lazy length check backstops this).
+        // The backing changed, so every pixel kept in the persistent buffer sits at the wrong place for the new width (a rotation even keeps the length): the buffer is wiped and the next frame repaints it whole, never a damage-only composite over stale rows (Windows field 2026-11-30: a garbled background that stayed until something repainted every pixel).
         let (bw, bh) = self.surfaces[si].backing();
         let scr_px = bw * bh;
-        if self.surfaces[si].persistent_screen.len() != scr_px {
-            self.surfaces[si].persistent_screen.resize(scr_px, 0);
-        }
+        self.surfaces[si].persistent_screen.clear();
+        self.surfaces[si].persistent_screen.resize(scr_px, 0);
+        self.pending_full_repaint = true;
         // Re-query the work area against the refreshed monitor rect — panels/struts may have moved with the mode change.
         self.surfaces[si].work_area =
             monitor_work_area(self.surfaces[si].origin, self.surfaces[si].size);
