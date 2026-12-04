@@ -1098,7 +1098,7 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
         true
     }
 
-    /// The scratch buffer as the display's pixels, into the surface: a full screen at the panel's width `stride`, the frame at (`fx`, `fy`) on it (ferros WINDOWS.md: every app's surface is the whole screen). With the display's `bake` (op 65) the pixels are baked here ([`PanelPixel::to_baked`]: the display then only dithers them, ferros COMPOSITOR.md "Baked"), else converted as the depth's own format ([`PanelPixel::to_panel`]).
+    /// The scratch buffer as the display's pixels, into the surface: a full screen at the panel's width `stride`, the frame at (`fx`, `fy`) on it (ferros WINDOWS.md: every app's surface is the whole screen), in the depth's own format ([`PanelPixel::to_panel`]: at 16 bits fluor's G2t16, a copy). fluor does not bake (ferros COMPOSITOR.md "The present", 2026-12-04: every app renders working values, the display's present stage makes the panel's codes once a frame); the display's `bake` (op 65, the identity since then) is used only for an app that writes its own frame baked ([`crate::host::app::FluorApp::present_baked`]) and for a layered window's layers, which the display's layered form takes as g2t codes.
     /// Only what the last draw changed is converted (the surface keeps the rest from the frames before), its rows split across the worker cores in one dispatch.
     pub fn present(&mut self, surface: &mut [u64], stride: usize, fx: usize, fy: usize, bake: Option<&crate::host::panel::Bake>) {
         let t0 = sys::now();
@@ -1250,9 +1250,10 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
                 let (x0, y0, x1, y1) = (p.x0 - fx, p.y0 - fy, p.x1 - fx, p.y1 - fy);
                 let dst = &mut surface[at * stride..(at + (y1 - y0)) * stride];
                 self.written.0.push(PixelRect::new(p.x0, at, p.x1, at + (y1 - y0)));
-                match bake {
-                    Some(b) => dst.par_chunks_mut(stride).zip(src[y0 * w..y1 * w].par_chunks(w)).for_each(|(d, s)| P::to_baked(&s[x0..x1], &mut d[fx + x0..fx + x1], b)),
-                    None => dst.par_chunks_mut(stride).zip(src[y0 * w..y1 * w].par_chunks(w)).for_each(|(d, s)| P::to_panel(&s[x0..x1], &mut d[fx + x0..fx + x1])),
+                // The depth's own format; a layered window's content layer as g2t codes thru the display's bake (its layered form reads `BAKED` layers alone, ferros display layered.rs).
+                match (bake, self.layers.is_some()) {
+                    (Some(b), true) => dst.par_chunks_mut(stride).zip(src[y0 * w..y1 * w].par_chunks(w)).for_each(|(d, s)| P::to_baked(&s[x0..x1], &mut d[fx + x0..fx + x1], b)),
+                    _ => dst.par_chunks_mut(stride).zip(src[y0 * w..y1 * w].par_chunks(w)).for_each(|(d, s)| P::to_panel(&s[x0..x1], &mut d[fx + x0..fx + x1])),
                 }
             }
         }
@@ -1585,10 +1586,10 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
     let mut behind = false;
     // The app's keyboard wish not yet sent to the display (`keyboard_wish`, op 68).
     let mut wish: Option<bool> = None;
-    // The display's bake (op 65): with it every frame is baked here and shown `BAKED`; a display without it gets the depth's own format, as before.
+    // The display's bake (op 65): kept for an app that writes its own frame baked (`FluorApp::bakes_own`, `own_baked`) and for layers; fluor's own frames are shown in the depth's own format whatever the display answers (ferros COMPOSITOR.md "The present", 2026-12-04: no bake on the app side). A display from 2026-12-04 answers the identity, so an app's own baked frame is its working values passed thru; an older one answers its real bake, and both formats it reads.
     let mut bake = ask_bake(display);
     match &bake {
-        Some(b) => println!("fluor: the display bakes (generation {}): frames baked here, shown as the panel's codes", b.generation),
+        Some(b) => println!("fluor: the display answers op 65 (generation {}, k {}, g {}): fluor's frames in this depth's own format, an app's own baked frame with it", b.generation, b.k, b.g),
         None => println!("fluor: the display does not bake: frames in this depth's own format"),
     }
     // A display that composes layers (ferros docs/GPU-COMPOSE.md 3.2), baked ones only, from a depth whose pixels see through (at 8 bits a layer would hide the ones behind it): the chrome gets a surface of its own and the noise is handed over as parameters, so neither is drawn into the frame.
@@ -1749,9 +1750,11 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             m[5..7].copy_from_slice(&(w as u16).to_le_bytes());
             m[7..9].copy_from_slice(&(h as u16).to_le_bytes());
             m[9..17].copy_from_slice(&base.to_le_bytes());
-            // Baked when this host baked the frame (`present` with the display's bake), or the app made its own frame in the surface baked itself (`FluorApp::own_baked`); else the depth's own format.
+            // A layered window's frame drawn from the scratch and baked here names its layers after the 50-byte form (`layered_tail`); an app's own frame is the plain show it always was.
+            let layers_now = shell.layers.is_some() && bake.is_some() && !shell.own && !shell.app_bakes;
+            // Baked when the app baked its changed rects itself (`FluorApp::present_baked`), made its own frame in the surface baked (`FluorApp::own_baked`), or the window shows its layers; else the depth's own format: fluor's frames are not baked (ferros COMPOSITOR.md "The present").
             let own_in_surface = shell.own && shell.app.own_frame().is_none();
-            m[18] = if (bake.is_some() && !own_in_surface) || (own_in_surface && shell.app.own_baked()) { crate::host::panel::BAKED } else { P::FORMAT };
+            m[18] = if shell.app_bakes || layers_now || (own_in_surface && shell.app.own_baked()) { crate::host::panel::BAKED } else { P::FORMAT };
             // Every show names what changed (ferros_sys `show_changed`): the part of the surface this present wrote (`FerrosShell::shown`: the converted damage, and on a scroll frame the moved pane or its ring), or the whole frame for the app's own frame.
             // The display publishes only that and owes it to its other phases (2026-11-17: until then a caret's blink or a hover was a whole screen's publish).
             let opaque = shell.app.opaque();
@@ -1767,8 +1770,6 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             if let Some(b) = own {
                 m[28..36].copy_from_slice(&b.to_le_bytes());
             }
-            // A layered window's frame drawn from the scratch and baked here names its layers after the 50-byte form (`layered_tail`); an app's own frame is the plain show it always was.
-            let layers_now = shell.layers.is_some() && bake.is_some() && !shell.own && !shell.app_bakes;
             // To a display that reads a ring, every show is the 50-byte form: the 40-byte one (the buffer, 0 for the surface itself; the frame's own time, its draw and present) and the ring, [x u16][y u16][w u16][h u16][origin u16], a height of 0 for none (a layered show's ring is its layer's).
             // Stated with every show, so the display holds nothing of it the host did not just say.
             let len = if ring_ok || layers_now {

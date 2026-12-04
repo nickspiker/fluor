@@ -3,7 +3,7 @@
 //! A pixel's α composites it over black in darkness space: fluor's darkness is premultiplied (`under` deposits darkness × α, so darkness ≤ α), what is still transparent is white until something is put under it, and black under it adds darkness `top − α`; so the visible code is `α − darkness`. (Until 2026-11-07 the darkness was taken as straight, `(top − darkness) × α`, right only where α is whole: every translucent edge came out too bright.)
 //! At 16 bits the display reads the pixels as fluor drew them (owner, 2026-10-29: fluor the one compositor, passed straight through): the window is shown with format `G2T16` (op 22's last byte) and the display decodes each pixel itself (ferros payloads/display `working`, the composite and table below), so the 16-bit present is a copy. The 8-bit present still converts here.
 
-//! A display that bakes (ferros COMPOSITOR.md "Baked", 2026-11-12; owner: "if the GPU touches it last and we precompute the tanh highlight colours for all elements then it's a straight thru render") takes a third format, `BAKED`: each pixel already the panel's own codes, so the display only dithers and packs it. Then the present here is the bake (`Bake`, its parameters the display's op 65), for both depths: fluor's code over black, its light by the display's roll-off, the panel's matrix and gamma, the code in Q16. A display without op 65 gets the formats above, as before.
+//! A display that bakes (ferros COMPOSITOR.md "Baked", 2026-11-12) takes a third format, `BAKED`, made by `Bake` from the display's op 65. Since 2026-12-04 (ferros COMPOSITOR.md "The present": every app renders working values, the display's present stage makes the panel's codes once a frame) fluor's own frames are never baked: they go in the depth's own format above. `Bake` stays for an app that writes its own frame baked (`FluorApp::present_baked`, `own_baked`: Lumis, Mahere) and for a layered window's layers; a display from 2026-12-04 answers op 65 with the identity (each channel's g2t code itself), so what they make is their working values passed thru. It goes once those apps show G2t16 themselves.
 
 use crate::pixel::{Argb8, G2t16, Pixel};
 
@@ -25,9 +25,9 @@ pub trait PanelPixel: Pixel {
     fn to_baked(src: &[Self], dst: &mut [u64], bake: &Bake);
 }
 
-/// Whether a frame must be drawn whole: the first, one the host asked for (back in front), or the first after the app stopped baking its own frame into the surface (`FluorApp::bakes_own`): while it baked, the scratch was neither cleared nor drawn, so its pixels outside a partial damage are stale, and the surface holds the app's frame rather than the scratch's (a scroll would move it as though it were).
+/// Whether a frame must be drawn whole: the first, one the host asked for (back in front), or the first after the app started or stopped baking its own frame into the surface (`FluorApp::bakes_own`): while it baked, the scratch was neither cleared nor drawn, so its pixels outside a partial damage are stale, and the surface holds the app's frame rather than the scratch's (a scroll would move it as though it were); and since fluor's own frames are not baked (2026-12-04) the two are in different formats, so the first frame either way writes the whole surface in its own.
 pub(crate) fn whole_frame(first: bool, asked: bool, baked_last: bool, bakes_now: bool) -> bool {
-    first || asked || (baked_last && !bakes_now)
+    first || asked || baked_last != bakes_now
 }
 
 /// The rects a `w × h` frame draws: the whole frame when it must be (`whole_frame`), else the app's own, cut at the frame.
@@ -634,7 +634,7 @@ mod tests {
         assert!(whole_frame(false, true, false, false));
         assert!(whole_frame(false, false, true, false), "baking stopped: the scratch is stale");
         assert!(!whole_frame(false, false, true, true), "still baking: the app writes its own damage");
-        assert!(!whole_frame(false, false, false, true), "baking starts: the app writes its damage straight into the surface");
+        assert!(whole_frame(false, false, false, true), "baking starts: the surface holds the scratch's own format, so the first baked frame is whole");
         assert!(!whole_frame(false, false, false, false));
     }
 
