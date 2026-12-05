@@ -136,6 +136,8 @@ const PLANE_HEAD: usize = 64;
 
 /// Op 22's mode byte: the frame's hit ids were written into the plane this show names (ferros payloads/display main.rs `IDS`), so the display reads them into its map with this show's rows; a show without it leaves the display's map as the last show with it did.
 const MODE_IDS: u8 = 1 << 4;
+/// The show's mode bit for a window whose colour is absolute (ferros_sys `window::ABSOLUTE`): shown thru identity, not the room's adaptation.
+const MODE_ABSOLUTE: u8 = 1 << 5;
 
 impl HitPlane {
     /// The display's plane for the surface at `base`, for a frame `w × h` at (`fx`, `fy`) on a panel `pw` wide: None from a display without op 88 or when it refused (the app then shows as one id, its window, as before).
@@ -1768,7 +1770,7 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             m[21..23].copy_from_slice(&((fy + c.y0) as u16).to_le_bytes());
             m[23..25].copy_from_slice(&(c.width() as u16).to_le_bytes());
             m[25..27].copy_from_slice(&(c.height() as u16).to_le_bytes());
-            m[27] = (if opaque { 8 } else { 0 }) | (if absolute { 1 << 5 } else { 0 }) | (if ids_written { MODE_IDS } else { 0 });
+            m[27] = (if opaque { 8 } else { 0 }) | (if absolute { MODE_ABSOLUTE } else { 0 }) | (if ids_written { MODE_IDS } else { 0 });
             if let Some(b) = own {
                 m[28..36].copy_from_slice(&b.to_le_bytes());
             }
