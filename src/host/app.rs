@@ -917,6 +917,11 @@ pub trait FluorApp<P: crate::pixel::Pixel = crate::pixel::Argb8> {
         false
     }
 
+    /// The app's colour is absolute: a host that adapts windows to the room (ferros's display since 2026-12-04, its ambient and paper modes) shows this one thru identity instead, so a camera's preview, a picture or a video keeps its own white while the windows around it follow the room (ferros_sys `window::ABSOLUTE`, the mode byte's bit 5). False (the default); asked each frame, so an app can answer by its screen.
+    fn absolute(&self) -> bool {
+        false
+    }
+
     /// Draw on fluor's GPU (macOS always presents thru wgpu; Linux with fluor's `gpu` feature): `Some` asks for a device with these features and limits, made once, on the adapter that presents to the window, before [`Self::init`]. `None` (the default) keeps Linux on softbuffer and gives macOS a plain device.
     #[cfg(fluor_gpu)]
     fn gpu_request(&self, _adapter: &wgpu::Adapter) -> Option<super::gpu::GpuRequest> {

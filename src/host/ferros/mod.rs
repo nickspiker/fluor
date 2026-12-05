@@ -1758,6 +1758,8 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             // Every show names what changed (ferros_sys `show_changed`): the part of the surface this present wrote (`FerrosShell::shown`: the converted damage, and on a scroll frame the moved pane or its ring), or the whole frame for the app's own frame.
             // The display publishes only that and owes it to its other phases (2026-11-17: until then a caret's blink or a hover was a whole screen's publish).
             let opaque = shell.app.opaque();
+            // Its colour absolute (`FluorApp::absolute`): shown thru identity, not the room's adaptation (ferros_sys `window::ABSOLUTE`, bit 5).
+            let absolute = shell.app.absolute();
             // An app that drew into a buffer of its own (`FluorApp::own_surface`) says which, in the 36-byte form: the display shows that buffer and answers once it has taken it (ferros GPU-KISTS.md 1.4, the mailbox).
             let own = if shell.own { shell.app.own_surface() } else { None };
             // An app's own frame names what it says changed (`FluorApp::own_changed`), the whole frame where it says nothing.
@@ -1766,7 +1768,7 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
             m[21..23].copy_from_slice(&((fy + c.y0) as u16).to_le_bytes());
             m[23..25].copy_from_slice(&(c.width() as u16).to_le_bytes());
             m[25..27].copy_from_slice(&(c.height() as u16).to_le_bytes());
-            m[27] = (if opaque { 8 } else { 0 }) | (if ids_written { MODE_IDS } else { 0 });
+            m[27] = (if opaque { 8 } else { 0 }) | (if absolute { 1 << 5 } else { 0 }) | (if ids_written { MODE_IDS } else { 0 });
             if let Some(b) = own {
                 m[28..36].copy_from_slice(&b.to_le_bytes());
             }
