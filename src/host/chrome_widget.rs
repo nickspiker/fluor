@@ -1457,7 +1457,7 @@ mod tests {
         }
         assert!(b.lay_into(&mut fb, w, h, &rects, None).is_empty());
         assert!(fa == fb, "laid into the frame, the chrome is flatten_chrome_into over each rect");
-        assert!(a.hit_test_map == b.hit_test_map);
+        assert!(a.hit_test_map[..] == b.hit_test_map[..]);
         let mut layer = alloc::vec![0u32; w * h];
         let wrote = c.lay_into(&mut fc, w, h, &rects, Some(&mut layer));
         assert!(!wrote.is_empty() && wrote != crate::canvas::PixelRect::new(0, 0, w, h), "the chrome's layer is its own box, not the frame: {wrote:?}");
@@ -1476,6 +1476,6 @@ mod tests {
         }
         assert!(moved > 0, "what the app drew in front of the chrome inside its box went into the layer");
         assert!(fc[(h - 60) * w + w / 2] != 0, "the dot far from the chrome stays in the frame");
-        assert!(a.hit_test_map == c.hit_test_map, "the hits are claimed against the same pixels in front of the chrome");
+        assert!(a.hit_test_map[..] == c.hit_test_map[..], "the hits are claimed against the same pixels in front of the chrome");
     }
 }

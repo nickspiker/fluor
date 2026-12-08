@@ -842,12 +842,13 @@ impl<P: Pixel> MultiTextbox<P> {
 
     // ---- Blinkey / bboxes ----
 
+    /// Flip the blinkey wave between top-bright and bottom-bright, the same rule as the single-line textbox: the caret never goes dark, it alternates ends.
     pub fn flip_blinkey(&mut self) -> bool {
         if !self.focused {
             return false;
         }
-        self.blinkey_visible = !self.blinkey_visible;
         self.blinkey_wave_top = !self.blinkey_wave_top;
+        self.blinkey_visible = true;
         true
     }
     /// Viewport-space caret rect (the blinkey band).
