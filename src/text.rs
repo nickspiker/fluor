@@ -11,6 +11,14 @@ use unicode_script::Script;
 use swash::scale::{Render, ScaleContext, Source, image::Image as SwashImage};
 use swash::zeno::Transform as PathTransform;
 
+/// Open Sans, variable (the primary Latin family), as the binary holds it.
+static OPEN_SANS: &[u8] = include_bytes!("../assets/Open_Sans/OpenSans-VariableFont_wdth,wght.ttf");
+/// Noto Sans Symbols 2 (the monochrome symbol fallback), as the binary holds it.
+static SYMBOLS: &[u8] = include_bytes!("../assets/Noto_Sans_Symbols2/NotoSansSymbols2-Regular.ttf");
+/// Noto Color Emoji (the colour-emoji fallback), as the binary holds it.
+#[cfg(feature = "emoji")]
+static EMOJI: &[u8] = include_bytes!("../assets/NotoColorEmoji.ttf");
+
 // The 8-bit-only blits (legacy byte buffers), kept apart from the α + darkness path every depth shares.
 mod argb8;
 
@@ -267,15 +275,14 @@ impl TextRenderer {
         let mut db = Database::new();
 
         // Open Sans, VARIABLE (wght 300..800, wdth 75..100) — the primary Latin family, every weight a real one (Nick 2026-10-14, "get it all variable"). It replaced the static Regular + Bold, between which every 500 and 600 a consumer asked for used to snap to 400 or 700.
-        db.load_font_data(include_bytes!("../assets/Open_Sans/OpenSans-VariableFont_wdth,wght.ttf").to_vec());
+        // Each face is read where the binary holds it (a `&'static` slice behind fontdb's Arc), never copied: `load_font_data(include_bytes!(..).to_vec())` put a second copy of every face on the heap for each TextRenderer, 1.2 MB a renderer for these two (2026-12-08).
+        db.load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(OPEN_SANS)));
         // Noto Sans Symbols 2 — the deterministic MONOCHROME symbol fallback. Covers hearts ♥♡, stars, checks, weather, geometric shapes, arrows, dingbats, box-drawing, and math that Open Sans lacks. Swash rasterizes these as a coverage Mask (tinted with the style colour like any glyph).
-        db.load_font_data(
-            include_bytes!("../assets/Noto_Sans_Symbols2/NotoSansSymbols2-Regular.ttf").to_vec(),
-        );
+        db.load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(SYMBOLS)));
         // Noto Color Emoji — the deterministic COLOUR-emoji fallback (CBDT/CBLC bitmap strikes, family name "Noto Color Emoji"). swash returns these as `Content::Color` RGBA images (not a coverage mask), and the blit's Color branch composites the glyph's OWN sRGB pixels into the darkness buffer, ignoring the style colour — snowman ☃, faces, hands, flags, ZWJ families, and skin tones show in true colour. The old "doesn't rasterize cleanly" note is obsolete now the Color path exists. ~10.7 MB embedded so a fluor build renders emoji with NO host-font read.
         // Gated behind the `emoji` feature: the font is 11 MB, which pushes the crate tarball over crates.io's 10 MiB limit, so it is excluded from the published package (see `exclude` in Cargo.toml). Enable `emoji` for a git/local checkout that has assets/NotoColorEmoji.ttf present.
         #[cfg(feature = "emoji")]
-        db.load_font_data(include_bytes!("../assets/NotoColorEmoji.ttf").to_vec());
+        db.load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(EMOJI)));
 
         db.set_sans_serif_family("Open Sans");
 
@@ -421,6 +428,15 @@ impl TextRenderer {
     pub fn load_font_data_named(&mut self, data: Vec<u8>) -> Option<String> {
         let db = self.font_system.db_mut();
         db.load_font_data(data);
+        db.faces()
+            .last()
+            .and_then(|f| f.families.first().map(|(name, _)| name.clone()))
+    }
+
+    /// As [`Self::load_font_data_named`], for a face the binary holds (`include_bytes!`): read where it lies, never copied onto the heap.
+    pub fn load_font_static_named(&mut self, data: &'static [u8]) -> Option<String> {
+        let db = self.font_system.db_mut();
+        db.load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(data)));
         db.faces()
             .last()
             .and_then(|f| f.families.first().map(|(name, _)| name.clone()))
