@@ -280,7 +280,7 @@ fn main() {
 It needs the desktop host, which is not a default feature:
 
 ```toml
-fluor = { version = "0.0.7", features = ["host-winit"] }
+fluor = { version = "0.0.8", features = ["host-winit"] }
 ```
 
 That's the floor: a window with nothing in it. All visible content, the chrome included, is the app's: compose `DefaultChrome` for the window frame. `impl FluorApp<G2t16>` and a `&mut [u64]` target make the same app 16-bit. For the pattern with the chrome wired (hit map, hover overlay, resize edges, window drag) read [`examples/depth.rs`](examples/depth.rs) and run it with `cargo run --example depth --features host-winit`.

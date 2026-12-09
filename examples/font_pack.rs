@@ -1,5 +1,5 @@
 //! `font_pack <pack id> <font file> <source> <licence file> <out.vsf>`: one unmodified font file made a signed font pack ([`fluor::packs`]), then read back through the same check an app makes.
-//! The key is the author's, read from FLUOR_SIGNING_KEY or /mnt/Harbor/Code/keys/photon-signing-key (32 raw bytes) and never printed.
+//! The key is the author's, read from the file FLUOR_SIGNING_KEY names (32 raw bytes) and never printed.
 fn fail(msg: &str) -> ! {
     eprintln!("font_pack: {msg}");
     std::process::exit(1)
@@ -8,7 +8,7 @@ fn fail(msg: &str) -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [id, font, source, licence, out] = args.as_slice() else { fail("usage: font_pack <pack id> <font file> <source> <licence file> <out.vsf>") };
-    let path = std::env::var("FLUOR_SIGNING_KEY").unwrap_or_else(|_| "/mnt/Harbor/Code/keys/photon-signing-key".into());
+    let path = std::env::var("FLUOR_SIGNING_KEY").unwrap_or_else(|_| fail("name the signing key's file with FLUOR_SIGNING_KEY"));
     let key: [u8; 32] = std::fs::read(&path).unwrap_or_else(|e| fail(&format!("{path}: {e}"))).try_into().unwrap_or_else(|_| fail("the signing key must be exactly 32 bytes"));
     let face = std::fs::read(font).unwrap_or_else(|e| fail(&format!("{font}: {e}")));
     let licence = std::fs::read_to_string(licence).unwrap_or_else(|e| fail(&format!("{licence}: {e}")));
