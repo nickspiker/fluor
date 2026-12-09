@@ -6,6 +6,10 @@
 //! Every mainstream layout system is pixel-anchored: Android `dp`, CSS `px`, WPF DIPs, iOS `pt`, Flutter `dp` — all scale factors on a fixed physical reference. Even CSS `vmin` (the closest "viewport-relative" unit) uses `min(w, h)` and inherits a discontinuity at the diagonal. Fluor uses **harmonic-mean span** `2wh/(w+h)` as its scaling base, with the origin at the viewport center and `+y` down. That combination — center-origin + harmonic-mean unit + default convention (not opt-in) — appears to be unoccupied territory among compositors and toolkits.
 //!
 //! Built to deduplicate the chrome / paint code currently duplicated across photon, rhe, and mandelbrot-exploder, and to be the eventual compositor for ferros.
+//!
+//! Compositing is front to back thru one kernel, [`pixel::Blend::under`], over α + darkness pixels at two depths ([`pixel::Pixel`]: [`pixel::Argb8`] at 8 bits a field, [`pixel::G2t16`] at 16); every kernel, [`Group`], the widgets and the chrome are generic over the depth, 8-bit unless named.
+//!
+//! Hosts are features, none of them a default: `host-winit` (Linux, Windows, macOS), `host-android`, `host-ferros`. An app implements `host::app::FluorApp` once and the host in use drives it. Without `std` the crate is `no_std` with `alloc`. `text` (default) brings the text renderer and the widgets.
 
 extern crate alloc;
 

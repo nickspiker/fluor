@@ -4,7 +4,7 @@
 //!
 //! Compose [`super::chrome_widget::DefaultChrome`] for the borderless window frame, [`crate::widgets::Textbox`] / [`crate::widgets::BlinkTimer`] for the textbox + blinking-cursor pattern, [`crate::Group`] for sub-viewport composite caching. The [`Context`] struct exposes the host's shared resources (viewport, text renderer, window handle, modifier state) to the consumer for the duration of each callback.
 //!
-//! The current `desktop::run(compositor, title)` is a transitional shim that wraps the legacy demo into a `FluorApp`. New code should use [`run_app`] directly.
+//! The desktop entry point is [`run_app`] (feature `host-winit`); the Android and ferros hosts have their own shells (`host::android`, `host::ferros`) driving the same trait.
 
 use super::WindowHandle;
 use crate::coord::Coord;

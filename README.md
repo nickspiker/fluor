@@ -8,11 +8,11 @@ fluor draws windows in the natural order. Front to back, like stacking sheets of
 
 Every other GUI compositor paints back to front. Background, then content, then chrome, then overlays. Most of that paint gets covered up by the next pass. It works. It's also mostly busywork. On a desktop you don't notice. On a watch, a phone, or anything battery bound, it's the difference between fluid and stuttering.
 
-The reason nobody else renders top down comes down to encoding. Compositing is filter stacking. Stack tinted glass, stack slide-film dye layers, stack window surfaces — densities add, opacities accumulate, nothing subtracts. The Porter-Duff `out = src · α + dst · (1 − α)` formula in every textbook is not what compositing physically does; the `1 − α` term is a coordinate-change artifact, the cost of running an additive operator thru brightness storage. Store the complement and the operator collapses to addition. fluor calls this **α + darkness** storage. Opacity in the top byte, industry standard direction, 255 means opaque. Darkness in the bottom three, the bitwise complement of visible RGB. Both halves accumulate from zero. Empty pixel is `0x00000000`. Saturated black is `0xFFFFFFFF`. The blend kernel is pure addition. The done check is `if dst >= 0xFF000000`, one CPU compare against an immediate. Brightness is recovered once at the panel boundary as a single bit flip. One encoding choice, the whole pipeline simplifies. No GPU needed. The scalar CPU path hits roughly 500 fps fullscreen at 4K.
+The reason nobody else renders top down comes down to encoding. Compositing is filter stacking. Stack tinted glass, stack slide-film dye layers, stack window surfaces — densities add, opacities accumulate, nothing subtracts. The Porter-Duff `out = src · α + dst · (1 − α)` formula in every textbook is not what compositing physically does; the `1 − α` term is a coordinate-change artifact, the cost of running an additive operator thru brightness storage. Store the complement and the operator collapses to addition. fluor calls this **α + darkness** storage. Opacity in the top byte, industry standard direction, 255 means opaque. Darkness in the bottom three, the bitwise complement of visible RGB. Both halves accumulate from zero. Empty pixel is `0x00000000`. Saturated black is `0xFFFFFFFF`. The blend kernel is pure addition. The done check is `if dst >= 0xFF000000`, one CPU compare against an immediate. Brightness is recovered once at the panel boundary, in the one pass that hands the frame to the OS. One encoding choice, the whole pipeline simplifies. No GPU needed. The scalar CPU path hits roughly 500 fps fullscreen at 4K.
 
 The coordinate system is the second move. Layout uses harmonic mean relative units (`2wh / (w + h)`) centered on the viewport origin. No pixel value appears anywhere in user code. The same layout code is provably correct on a watch and an 8K monitor. Frame independent the way physics equations became frame independent after relativity. You don't write responsive code. There is nothing to respond to.
 
-The four sections below trace those moves and the two consequences (CPU softbuffer rendering, multi app system compositor scaling). Same engine drives a desktop demo today, an ARM bare metal display next, and, at scale, a system compositor with privacy enforced by the protocol itself rather than by trust.
+The four sections below trace those moves and the two consequences (CPU softbuffer rendering, multi app system compositor scaling). Same engine drives desktop windows (Linux, Windows, macOS), Android and ferros today, and, at scale, a system compositor with privacy enforced by the protocol itself rather than by trust.
 
 ---
 
@@ -66,7 +66,7 @@ fluor flips both choices. Direction goes front to back so an opaque destination 
 // RGB stores darkness (0 means white, 255 means black).
 // Empty pixel = 0x00000000. Argb8 is a type alias for u32.
 trait Blend {
-    fn under(self, bottom: Argb8, mode: BlendMode) -> Argb8;
+    fn under(self, bottom: Self, mode: BlendMode) -> Self;
 }
 
 impl Blend for Argb8 {
@@ -97,11 +97,11 @@ Compositing accumulates absorption. Each layer in the stack absorbs some of the 
 
 Brightness storage is a representation mismatch with that operator. The accumulator wants to grow toward darkness, but the bytes hold the brightness complement, so every layer's contribution gets converted (`255 − x` for colour, `1 − α` for opacity) before it can be added. The familiar `out = src · α + dst · (1 − α)` over formula is exactly that conversion sitting in the inner loop: the `1 − α` term is the price of running an absorption-domain accumulator thru brightness-domain storage. Every `255 − bot_R` in a textbook blend mode is the same tax on the colour channels.
 
-Store darkness directly and the conversion disappears. The bytes already hold what the operator needs. Layering becomes a pure add, both halves of the pixel work the same way (start at 0, accumulate up, saturate at 0xFF), and the kernel runs one operator across all four bytes with no asymmetric handling between α and RGB. Brightness is recovered exactly once at the panel boundary as a single bit flip, folded into the existing clip mask multiply plus Linux premultiply step at no measurable cost. The kernel never sees brightness.
+Store darkness directly and the conversion disappears. The bytes already hold what the operator needs. Layering becomes a pure add, both halves of the pixel work the same way (start at 0, accumulate up, saturate at 0xFF), and the kernel runs one operator across all four bytes with no asymmetric handling between α and RGB. Brightness is recovered exactly once at the panel boundary: the present reads each pixel as light over black, `α − darkness` (the stored darkness is premultiplied, so that is already the premultiplied colour every presenter takes), thru one table lookup per channel, folded into the clip mask multiply in a single pass. The kernel never sees brightness.
 
 #### Slide film does the same thing
 
-Each emulsion layer in a slide stores dye density. Yellow, magenta, cyan, additive in the log domain. Empty film is clear. Maximum density is opaque black. The projector lamp passes thru the stacked dyes and the result is the visible image. fluor's α + darkness convention is the digital version of the same encoding, with the panel-boundary bit flip standing in for the projector lamp. The compositing early out exists in slide film too, enforced by physics. Once dye density saturates, no light reaches the layers behind, so those dyes contribute nothing regardless of how much is there. fluor's `dst >= 0xFF000000` short circuit is that physics turned into a CPU compare. Negative plus paper printing and painter's algorithm compositing both lose this property for the same reason: both invert the encoding somewhere along the way and the additive accumulator goes with it.
+Each emulsion layer in a slide stores dye density. Yellow, magenta, cyan, additive in the log domain. Empty film is clear. Maximum density is opaque black. The projector lamp passes thru the stacked dyes and the result is the visible image. fluor's α + darkness convention is the digital version of the same encoding, with the panel-boundary decode standing in for the projector lamp. The compositing early out exists in slide film too, enforced by physics. Once dye density saturates, no light reaches the layers behind, so those dyes contribute nothing regardless of how much is there. fluor's `dst >= 0xFF000000` short circuit is that physics turned into a CPU compare. Negative plus paper printing and painter's algorithm compositing both lose this property for the same reason: both invert the encoding somewhere along the way and the additive accumulator goes with it.
 
 #### Why empty equals `0x00000000`
 
@@ -135,7 +135,7 @@ After layer 1 the buffer's α byte saturates at 255 at this pixel. Layers 2 and 
 | Layers executed | always N | stops at first opaque dst |
 | Repacks | 1 per layer | 0 (buffer carries packed state) |
 | Buffer initialization | `memset` or per frame clear | `calloc`, free zero pages |
-| OS boundary cost | per pixel pack plus premult | one XOR plus clip plus premult, single pass |
+| OS boundary cost | per pixel pack plus premult | one table lookup per channel plus clip, single pass |
 | Early out | impossible | `if dst >= 0xFF000000`, one CMP |
 
 In a real UI the frontmost opaque surface usually shows up at layer 1 or 2. Chrome, buttons, panels stay overwhelmingly opaque. The common case pays a few u32 multiplications for the semi transparent layers above the first opaque one, then stops. And not for the entire layer, just for the pixels that haven't already saturated from any topmost paint.
@@ -151,7 +151,7 @@ The reason is mathematical symmetry. Both halves of the pixel accumulate in the 
 | α (top) | opacity | 0 | 0xFF | adds up |
 | R/G/B | darkness | 0 | 0xFF | adds up |
 
-The Under kernel does one thing. Add the new layer's contribution to the running total. No asymmetric handling between α and RGB. The same `top + consumed` style update applies to all four bytes. Initialization is free (`calloc` gives zero pages without ever touching them). Saturation detection is a single u32 compare (`dst >= 0xFF000000`). The OS boundary is a single bit flip.
+The Under kernel does one thing. Add the new layer's contribution to the running total. No asymmetric handling between α and RGB. The same `top + consumed` style update applies to all four bytes. Initialization is free (`calloc` gives zero pages without ever touching them). Saturation detection is a single u32 compare (`dst >= 0xFF000000`). The OS boundary is a single pass.
 
 This combination (α direction matches industry standard, RGB direction is darkness so the apply step is pure addition, empty marker is zero init friendly, saturation marker is a single immediate compare) is the unique convention that makes all five properties true at once. Visible RGB storage forces subtractive math. Transparency direction α (255 means transparent) forces a non-zero empty marker. Premultiplied RGB breaks per mode blend semantics for partial α content.
 
@@ -166,6 +166,10 @@ The invariant `dark ≤ α` survives inductively. Empty pixel `(0, 0)` satisfies
 #### Internal naming
 
 Inside the codebase the α byte is named `α` or `alpha` (industry standard direction). The RGB bytes are named `dark_r`, `dark_g`, `dark_b` where the distinction matters. Elsewhere they're just `r`, `g`, `b` since the storage convention is documented at the type level. Theme colour constants are written as human readable visible RGB (`0x00_44_41_37` for a warm gray). A compile time `dark()` helper inverts to stored darkness and sets α=0xFF, so call sites read the colour they expect. The `Blend::under` trait is the only path that composites layers. No painter's algorithm fallback exists anywhere in the rendering pipeline.
+
+#### Two depths, one convention
+
+Everything above is written at 8 bits a field, and holds at 16. The `Pixel` trait names a depth (`DEPTH`, `ONE`, `ALPHA_SHIFT`, `OPAQUE`, `EMPTY`), and fluor has two: `Argb8`, the `u32` layout above, and `G2t16`, the same layout widened to a `u64` (`α << 48 | R << 32 | G << 16 | B`). Every rendering kernel, `Group`, `StackCompositor`, `Canvas`, the chrome and the widgets are generic over `P: Pixel`, 8 bits unless another depth is named, so every 255, 256 and `>> 8` in this section reads as the depth's `ONE`, `ONE + 1` and `>> DEPTH`. Colours stay authored at 8 bits and widen at a kernel's entry (`Pixel::from_g2t8`). An app picks its depth by the `FluorApp<P>` it implements. The desktop and Android present (`paint::Finalize`) takes a 16-bit frame to the 8-bit window surface with an ordered dither, so a gradient finer than one 8-bit step does not band.
 
 ### 5. Continuity everywhere, because humans feel it
 
@@ -185,15 +189,17 @@ The more important reason: the same CPU rasterizer runs on bare metal targets wi
 
 GPU support may show up if a specific workload genuinely requires it (high density vector animation, very large textures). Until then it adds complexity, not capability.
 
+What exists today is a GPU present, not a GPU rasterizer. macOS presents thru wgpu/Metal. On Linux the `gpu` feature lets an app that asks for it (`FluorApp::gpu_request`) draw its own picture on fluor's device, and that picture goes under the chrome on the window surface with no readback. Everything fluor itself draws is still the CPU path.
+
 ---
 
 ## Why float coordinates but u32 pixels
 
-Layout coordinates (`RuVec2`, `Viewport`) are float. Every relevant hardware target has native float arithmetic. NEON `fadd` and `fmul`, AVX/SSE `addps` and `mulps`. The precision is more than sufficient for layout geometry at any viewport size.
+Layout coordinates (`Coord`, `Viewport`, `Region`) are float. Every relevant hardware target has native float arithmetic. NEON `fadd` and `fmul`, AVX/SSE `addps` and `mulps`. The precision is more than sufficient for layout geometry at any viewport size.
 
-The compositing pass, the inner loop that actually writes pixels, runs entirely in `u32` packed ARGB and `u16` / `u8` integer arithmetic. No floats cross into the blend path. This is intentional and load bearing. Float conversion and float multiply in the inner loop are the dominant cost in conventional compositors. fluor cuts them out.
+The compositing pass, the inner loop that actually writes pixels, runs entirely in packed integers (`u32` at 8 bits a field, `u64` at 16) and integer arithmetic. No floats cross into the blend path. This is intentional and load bearing. Float conversion and float multiply in the inner loop are the dominant cost in conventional compositors. fluor cuts them out.
 
-Spirix (fluor's companion floating point arithmetic system) belongs on precision critical rasterizer paths and deterministic zoom applications, and ships as the default for the ferros build via a `spirix-coord` feature flag. It stays off by default for windowing because the software emulation overhead would erase the performance advantage of CPU rendering.
+Spirix (fluor's companion floating point arithmetic system) belongs on precision critical rasterizer paths and deterministic zoom applications; a `spirix-coord` feature flag for it is planned and does not exist yet. It stays off by default for windowing because the software emulation overhead would erase the performance advantage of CPU rendering.
 
 ---
 
@@ -211,21 +217,27 @@ That front to back ordering becomes a security primitive when enforced thru the 
 
 ## Status
 
-**v0, pre alpha.** Window chrome, pane composition, and transform aware text rendering all work end to end. Textboxes, widgets, and layout persistence still need building. Expect breaking changes at every layer until the first consumer migration validates the API.
+**v0, pre alpha.** Window chrome, widgets, and transform aware text rendering all work end to end on five hosts, at two pixel depths. Expect breaking changes at every layer.
 
 | Layer | State |
 |---|---|
-| Center origin coords (`RuVec2`, `Viewport`) | ✓ float storage, harmonic mean span/perimeter/diagonal_sq |
-| Pane tree (`Compositor`) | ✓ insert, remove, get, hit test, focus, z order, render |
-| Paint primitives | ✓ every primitive routes thru `Blend::under` (no painter's algorithm anywhere). fill_rect (solid and blend), stroke_rect, circle_filled, glyph rasterizers, background noise. `Clip`, `AlphaMask`, `Transform` types. `quantize_rotation` and `snap_rotation` helpers |
-| Window chrome | ✓ controls strip, edges and mask, hairlines, hover overlay. Always visible at minimum window size via `ceil(span/32)` span relative formula |
-| Drag and resize | ✓ self driven loop on every platform. fluor owns input, computes target geometry, pushes via `request_inner_size` and `set_outer_position`. Paints every vsync at the OS confirmed size. Linux X11 uses one atomic `XConfigureWindow` (via `x11rb`) when both size and position change so the WM applies them together. Unified across Linux, Windows, macOS. No WM `drag_resize_window` path, no macOS NSEvent polling hack. WM enforced `min_inner_size = (24, 8)` |
-| Text rendering | ✓ cosmic-text plus swash. Open Sans bundled. Transform aware (arbitrary rotation, skew, scale via `swash::scale`). Per glyph LRU cache keyed on `(font, glyph, size, transform)` |
+| Center origin coords (`Coord`, `Viewport`) | ✓ float storage, harmonic mean span/perimeter/diagonal_sq, RU to pixel |
+| Proportional layout (`Region`) | ✓ `split_v` / `split_h` by weights, each region carrying its own span. No tree, no solver |
+| Pixel depths (`Pixel`) | ✓ `Argb8` (8 bits a field, `u32`) and `G2t16` (16 bits a field, `u64`). Every kernel, group, widget and the chrome generic over the depth |
+| Paint primitives | ✓ every primitive routes thru `Blend::under` (no painter's algorithm anywhere). fill_rect, stroke_rect, circle_filled, AA shapes (rect, rotated rect, image, circle, ellipse, ring segments), squircles, glow, shadow, background noise. `Clip`, `AlphaMask`, `Transform` types. `quantize_rotation` and `snap_rotation` helpers |
+| Groups and stacks | ✓ `Group`, `StackCompositor` + `Op::{Push, Constant, Under(BlendMode)}` |
+| Damage | ✓ `Canvas` reports what each rasterizer touched; a frame names up to four damage rects and a scroll hint |
+| Hit map | ✓ one `HitId` a pixel, claimed front to back with the pixels: what shows decides who is in front (`paint::HitMap`, `claim_hit`) |
+| Window chrome | ✓ `DefaultChrome`: controls, edges and mask, hairlines, title, app icon orb, hover overlay |
+| Drag and resize | ✓ self driven loop on every desktop platform. fluor owns input, computes target geometry, pushes via `request_inner_size` and `set_outer_position`. Unified across Linux, Windows, macOS. No WM `drag_resize_window` path, no macOS NSEvent polling hack |
+| Text rendering | ✓ cosmic-text plus swash. Open Sans bundled. Transform aware (arbitrary rotation, skew, scale via `swash::scale`). Per glyph LRU cache. Font packs (`packs` feature): faces the binary does not carry, loaded from signed VSF documents |
+| Widgets | ✓ `Button`, `Textbox`, `MultiTextbox`, `Dropdown`, `Choice`, `Checkbox`, `Slider`, `List`, over the `Widget` / `Click` / `Key` / `Focus` / `Hover` / `Container` traits |
+| Theme | ✓ colour constants, and a runtime `Look` (`theme::look`, `set_look`) the button, textbox, checkbox, slider and list draw in |
+| Hosts | ✓ `host-winit` (Linux, Windows, macOS), `host-android`, `host-ferros`. The crate builds `no_std` without `std` for bare metal consumers |
 | Killswitch close | ✓ `std::process::exit(0)` on close and `CloseRequested`. No Drop chain, kernel reclaims everything |
-| Textbox and widgets | ✗ planned |
+| SIMD and threads | ✓ `simd` (the `wide` crate, 8 pixels an iteration, scalar fallback kept) and `rayon` (row loops and full buffer passes across the thread pool), both on by default |
 | Layout persistence (VSF) | ✗ planned. 1 Hz, release debounce |
-| `host-bare` (ferros, no_std framebuffer) | ✗ planned |
-| SIMD blit kernels (NEON, SSE2) | ✗ deferred. Scalar path already hits ~500 fps fullscreen at 4K |
+| `spirix-coord` | ✗ planned |
 
 ---
 
@@ -233,17 +245,28 @@ That front to back ordering becomes a security primitive when enforced thru the 
 
 ```rust
 use fluor::coord::Coord;
-use fluor::host::app::{Context, FluorApp, run_app};
-use winit::window::CursorIcon;
+use fluor::event::{CursorIcon, Event};
+use fluor::host::app::{run_app, Context, EventResponse, FluorApp};
 
 struct Hello;
 
 impl FluorApp for Hello {
-    fn render(&mut self, _target: &mut [u32], _ctx: &mut Context) {
-        // Your paint code lives here — fluor hands you a viewport-sized α + darkness scratch
-        // and a Context with the viewport, font cache, clip mask, and damage accumulator.
-        // The host runs finalize → shadow → OS handoff after this returns.
+    type UserEvent = ();
+
+    fn init(&mut self, _ctx: &mut Context) {}
+
+    fn on_resize(&mut self, _width: u32, _height: u32, _ctx: &mut Context) {}
+
+    fn on_event(&mut self, _event: &Event, _ctx: &mut Context) -> EventResponse {
+        EventResponse::Pass
     }
+
+    fn render(&mut self, _target: &mut [u32], _ctx: &mut Context) {
+        // Your paint code lives here: fluor hands you a viewport-sized α + darkness scratch
+        // and a Context with the viewport, text renderer, clip mask, and damage accumulator.
+        // Paint front to back. The host finalizes the frame and hands it to the OS after this returns.
+    }
+
     fn cursor_for(&self, _x: Coord, _y: Coord, _ctx: &Context) -> CursorIcon {
         CursorIcon::Default
     }
@@ -254,7 +277,13 @@ fn main() {
 }
 ```
 
-That's the floor — an empty window with chrome the host owns. For the full pattern (chrome wiring, multi-widget Container, focus arbitration, Tab cycling, overlay tints) read [`examples/panes.rs`](examples/panes.rs) and run it with `cargo run --example panes`.
+It needs the desktop host, which is not a default feature:
+
+```toml
+fluor = { version = "0.0.7", features = ["host-winit"] }
+```
+
+That's the floor: a window with nothing in it. All visible content, the chrome included, is the app's: compose `DefaultChrome` for the window frame. `impl FluorApp<G2t16>` and a `&mut [u64]` target make the same app 16-bit. For the pattern with the chrome wired (hit map, hover overlay, resize edges, window drag) read [`examples/depth.rs`](examples/depth.rs) and run it with `cargo run --example depth --features host-winit`.
 
 ---
 
@@ -262,64 +291,92 @@ That's the floor — an empty window with chrome the host owns. For the full pat
 
 ```
 fluor (lib)
-├── coord       : RuVec2, Coord (= f32)
-├── geom        : Viewport with span/perimeter/diagonal_sq + RU↔pixel
-├── pixel       : Argb8 (= u32, 0xααRRGGBB α + darkness convention). Blend trait with the
+├── coord       : Coord (= f32), the RU scalar
+├── geom        : Viewport with span/perimeter/diagonal_sq + RU→pixel, zoom
+├── region      : Region, a pixel rect carrying its own span. split_v / split_h by weights
+├── pixel       : Pixel trait (a depth) with Argb8 (= u32, 0xααRRGGBB α + darkness) and
+│                 G2t16 (= u64, the same layout at 16 bits a field). Blend trait with the
 │                 single `under(self, bottom, mode)` kernel. BlendMode { Normal, Multiply,
 │                 Screen, Add, Subtract, Overlay, Darken, Lighten }
+├── canvas      : Canvas (a pixel buffer + its Damage), PixelRect, DamageRects
 ├── stack       : StackCompositor + Op::{Push, Constant, Under(BlendMode)}
 │                 (Stack Notation evaluator with snapshot based partial re-eval)
-├── group       : Group { region, rpn: StackCompositor, blend: BlendMode, hitmask, text_clip }.
+├── group       : Group { region, rpn: StackCompositor, blend: BlendMode, hitmask, text_clip, id }.
 │                 flatten_into walks the bbox calling dst.under(src, blend) per pixel
-├── paint       : flatten(dst, src, mode). fill_rect_solid, fill_rect_blend, stroke_rect,
-│                 circle_filled, glyph::*, background_noise, noise_under. Clip / AlphaMask / Transform.
-│                 quantize_rotation + snap_rotation. ALL primitives route thru Blend::under.
-│                 No painter's algorithm path exists.
-├── pane        : Pane, PaneId, Compositor (tree + hit-test + focus + z-order + render).
-│                 Render iterates topmost first. Under chain handles z-order via dst-opaque early out
-├── text        : TextRenderer (cosmic-text + swash). Transform aware glyph
-│                 rasterization via swash::scale. Per glyph LRU image cache
+├── layout      : the layer stack's geometry as bands and spans, no allocation, no_std
+├── paint       : flatten(dst, src, mode). fill_rect, stroke_rect, circle_filled, draw_blinkey.
+│                 Clip / AlphaMask / Transform. quantize_rotation + snap_rotation.
+│                 HitId, HitMap, claim_hit: the hit map, claimed front to back.
+│                 ALL primitives route thru Blend::under. No painter's algorithm path exists.
+│   ├── shape     : AA rect, rotated rect, image, circle, ellipse, ring segments
+│   ├── squircle  : pills and rounded rects in the house squircle
+│   ├── edge      : the window edge's corner crossings and four-corner walk
+│   ├── glow, shadow : textbox glow, halo, window shadow
+│   ├── noise     : background_noise, noise_under (the liquid stone backdrop)
+│   ├── ring      : a scrolling pane as a ring of rows
+│   └── finalize  : the OS boundary. finalize_for_os, finalize_into_screen, the Finalize trait
+│                   (a depth the OS surfaces can be presented from), scroll_copy_rect
+├── text        : TextRenderer (cosmic-text + swash), TextStyle. Transform aware glyph
+│                 rasterization via swash::scale. Per glyph LRU image cache      (feature `text`)
+├── packs       : font packs: which pack a character needs, read (and, with
+│                 `packs-publish`, write) the signed VSF documents (feature `text`; read needs `packs`)
+├── widgets     : Button, Textbox, MultiTextbox, Dropdown, Choice, Checkbox,
+│                 Slider, List, BlinkTimer                                     (feature `text`)
+├── event       : fluor's own Event, Key, MouseButton, ModifiersState, Ime, CursorIcon
 ├── theme       : colour constants (visible-RGB literals. `dark()` helper inverts to stored
-│                 darkness + α=0xFF at compile time. Android byte swap behind cfg)
+│                 darkness + α=0xFF at compile time. Android byte swap behind cfg), the display
+│                 maps, and the runtime Look (look / set_look / look_generation)
 └── host/
-    ├── chrome         : draw_window_edges_and_mask, draw_strip_curves, draw_strip_hairlines,
-    │                    draw_strip_bg, draw_minimize_symbol, draw_maximize_symbol,
-    │                    draw_close_symbol, get_resize_edge — low-level chrome primitives
-    ├── chrome_widget  : DefaultChrome { Group, hit_test_map, four ChromeButton widgets }.
-    │                    Container impl walks the buttons; hover_colour_for / owns_hit query
-    │                    the live ids without exposing constants
-    ├── widget         : Widget + Click / Key / Focus / Hover capability traits. HitId u16
-    │                    dense allocator (`next_id`). linear_tab_next + apply_focus_change
-    │                    + build_overlay_deltas helpers. PaintCtx wraps the per-frame canvas
-    ├── icon           : Icon (vsfimg-decoded raster source for chrome's app-icon orb)
-    ├── os_input       : XSettings polling for OS double-click interval (Linux/X11)
-    └── app            : FluorApp trait + run_app entry point (feature `host-winit`).
-                         winit + softbuffer event loop. finalize_for_os does darkness→visible
-                         XOR + clip + premult in a single pass at the OS boundary. Self-driven
-                         resize / drag-move / maximize. Linux X11 input-region shape via x11rb.
-                         std::process::exit(0) on close for Killswitch compliance.
+    ├── chrome         : the low-level chrome rasterizers and get_resize_edge   (feature `icon`)
+    ├── chrome_widget  : DefaultChrome<P>: bg, chrome and hover layers, the hit map, the
+    │                    ChromeButton widgets, the title and the app icon orb
+    ├── widget         : Widget + Click / Key / Focus / Hover capability traits, Container.
+    │                    HitId dense allocator (`next_id`). linear_tab_next, dispatch_press /
+    │                    dispatch_release / dispatch_key, apply_focus_change, apply_pressed,
+    │                    apply_hover, build_overlay_deltas. PaintCtx wraps the per-frame canvas
+    ├── pointer        : PointerArbiter: press, hold, release and drag-off cancel, the same on every host
+    ├── icon           : Icon (decoded raster source for chrome's app-icon orb)
+    ├── os_input       : the OS double-click interval and drag threshold
+    ├── menu, wake, window_handle, event_response, clipboard, file_drag
+    ├── app            : FluorApp<P> trait + Context (any host), run_app (feature `host-winit`).
+    │                    winit event loop; softbuffer present on Linux, a layered window on
+    │                    Windows, wgpu/Metal on macOS. Self-driven resize / drag-move / maximize.
+    │                    Linux X11 input-region shape via x11rb.
+    │                    std::process::exit(0) on close for Killswitch compliance.
+    ├── android        : AndroidShell over ANativeWindow + JNI input          (feature `host-android`)
+    ├── ferros         : a FluorApp as a ferros process: the display server's app surface
+    │                    and the touch server                                  (feature `host-ferros`)
+    └── gpu            : the GPU present (macOS; Linux with feature `gpu`)
 ```
 
-Future: `host-bare` (no_std framebuffer for ferros), textbox + widget kit, SIMD kernels, layout VSF persistence.
+Future: layout VSF persistence, `spirix-coord`.
 
 ---
 
 ## Features
 
-- `default = ["std", "host-winit", "simd"]`
-- `host-winit`: winit + softbuffer desktop host (default. Transitively requires `text`)
-- `host-bare`: bare metal `&mut [u32]` framebuffer host (planned, gated for `no_std`)
-- `text`: cosmic-text + swash text rendering with transform support
-- `simd`: runtime dispatched NEON / SSE2 / AVX2 blit kernels (planned)
-- `spirix-coord`: Spirix arithmetic for precision critical paths (planned)
+- `default = ["std", "text", "simd", "rayon"]`
+- `std`: without it the crate is `no_std` (with `alloc`), the path bare metal consumers take
+- `text`: cosmic-text + swash text rendering with transform support, and the widgets
+- `simd`: portable SIMD thru the `wide` crate in the rasterizers, the boundary passes and the `under` kernel. The scalar path stays for builds without it
+- `rayon`: row loops and full buffer passes across the rayon thread pool (requires `std`)
+- `host-winit`: the desktop host (winit; softbuffer on Linux, a layered window on Windows, wgpu/Metal on macOS). NOT a default: winit and softbuffer have no Android backend, so each consumer names its host per target. Implies `text` and `icon`
+- `host-android`: the Android host (ANativeWindow + JNI). Implies `text` and `icon`
+- `host-ferros`: a `FluorApp` as a ferros process. Implies `text`, `icon` and `rayon`
+- `host-softbuffer`, `host-bare`: reserved names; no code is gated on them yet. A bare metal consumer builds with `default-features = false`
+- `gpu`: the GPU present on Linux (Vulkan thru wgpu) for an app that asks for it. Implies `host-winit`
+- `icon`: app icon decode for the chrome's orb (pulls vsf + rav1d). Implied by every host; headless paint and text consumers leave it off
+- `packs`: font packs, faces fetched by the app as signed VSF documents. `packs-publish` adds writing and signing them
+- `emoji`: embeds Noto Color Emoji (about 11 MB). Off by default and usable only from a git or local checkout: the font is excluded from the published crate
+- `amber`: the development build theme (a debug orange in the theme constants), so a development build is never mistaken for a release
 
 ---
 
 ## Building
 
 ```sh
-./build-development.sh   # canonical dev build
-cargo run --example panes
+./build-development.sh   # canonical dev build: cargo build, then cargo test
+cargo run --example depth --features host-winit
 ```
 
 `./build-development.sh` is preferred over `cargo build --release` per `AGENT.md`. Release builds only when explicitly requested.
@@ -330,7 +387,7 @@ cargo run --example panes
 
 `AGENT.md` governs this codebase. Notable rules: no bounds checks, clamps, or saturating arithmetic without proven justification (Rule 0). Decimal indexing forbidden. VSF type marker matching, never positional. No fixed pixel values (use `span`, `perimeter`, or `diagonal_sq`). Persistence cadence on streaming UI events is ≤1 Hz with flush on release. Public API stable. Internal renderer hot swappable via enum / feature / runtime detect.
 
-Pixel convention: `0xααRRGGBB`. α byte is opacity (industry standard direction, `α=0xFF` opaque). RGB bytes are darkness (bitwise complement of visible RGB). Empty pixel = `0x00000000`. The OS boundary applies a single `pixel ^= 0x00FFFFFF` to flip darkness back to visible RGB. Theme colour constants are written as human readable visible RGB (the compile time `dark()` helper inverts them at definition time). The `Blend::under` trait is the only path that composites layers. No painter's algorithm fallback exists anywhere.
+Pixel convention: `0xααRRGGBB`. α byte is opacity (industry standard direction, `α=0xFF` opaque). RGB bytes are darkness (bitwise complement of visible RGB). Empty pixel = `0x00000000`. The OS boundary decodes darkness back to visible RGB once, in one pass (`paint::finalize`). Theme colour constants are written as human readable visible RGB (the compile time `dark()` helper inverts them at definition time). The `Blend::under` trait is the only path that composites layers. No painter's algorithm fallback exists anywhere.
 
 ---
 

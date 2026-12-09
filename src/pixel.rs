@@ -13,7 +13,7 @@
 //!
 //! **Overflow proof**: with `top_α ∈ [0, 254]` on the math path (255 hits the early-out), let `k = 256 − top_α ∈ [2, 256]`. Then `consumed = floor(k × bot_α / 256) ≤ floor(k × 255 / 256) = k − 1 = 255 − top_α`. So `new_α = top_α + consumed ≤ 255`, never overflows. The invariant `dark ≤ α` is preserved inductively (base `(0, 0)`; step uses `contrib − consumed ≤ 0` from the same floor argument). Therefore `new_dark ≤ new_α ≤ 255` strictly — **plain `+` is safe everywhere, no `saturating_add` needed**.
 //!
-//! **Boundary**: paint primitives write α + darkness directly. The host present pass applies a single `pixel ^= 0x00FFFFFF` right before submitting to wgpu / softbuffer — flips darkness → visible RGB; α stays. Folded into `finalize_for_os` alongside the clip-mask multiply and (on Linux) the premultiply step. External inputs (cosmic-text glyph coverage, `pack_argb`) flip once at the import boundary, never per-frame.
+//! **Boundary**: paint primitives write α + darkness directly. The host present pass decodes each pixel once right before submitting to wgpu / softbuffer: light over black, `α − darkness` thru the display map (the darkness is premultiplied, so that is the premultiplied visible colour); α stays. Folded into `finalize_for_os` alongside the clip-mask multiply. External inputs (cosmic-text glyph coverage, `pack_argb`) flip once at the import boundary, never per-frame.
 //!
 //! # The unified `Blend::under` kernel
 //!

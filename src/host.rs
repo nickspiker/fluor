@@ -1,6 +1,6 @@
-//! Host backends — adapters between fluor's [`Compositor`](crate::Compositor) and the platform's window/framebuffer system.
+//! Host backends: adapters between an app's `FluorApp` ([`app`]) and the platform's window/framebuffer system.
 //!
-//! Per `## API / Implementation Separation` in AGENT.md, hosts are interchangeable: the same `Compositor` API drives the desktop winit+softbuffer host, the future ferros bare-metal framebuffer host, and anything else. Each host is gated by a Cargo feature so consumers compile in only what they need.
+//! Per `## API / Implementation Separation` in AGENT.md, hosts are interchangeable: the same `FluorApp` API drives the desktop winit host, the Android host, the ferros host, and anything else. Each host is gated by a Cargo feature so consumers compile in only what they need.
 
 // chrome + icon are gated on `icon` (vsf + rav1d app-icon decode) — rav1d can't build for wasm32,
 // and headless paint/text consumers (toka's browser renderer) never draw window chrome. Every real host feature (host-winit / host-softbuffer / host-android) implies `icon`, so hosts see no change.

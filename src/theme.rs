@@ -1,8 +1,8 @@
-//! Theme constants — colours and geometry shared between paint primitives, chrome, and (eventually) widgets. Sourced from photon's [theme.rs](/mnt/Harbor/Code/photon/src/ui/theme.rs); names match photon exactly so cross-codebase greps work.
+//! Theme constants — colours and geometry shared between paint primitives, chrome, and (eventually) widgets. Sourced from photon's `src/ui/theme.rs`; names match photon exactly so cross-codebase greps work.
 //!
 //! Colour layout: `0xααRRGGBB` (fluor internal format — top byte is α opacity, `α=0xFF` opaque; RGB bytes are DARKNESS, `0 = white potential, 255 = black`). The `0x00_xx_yy_zz` literals here are written with `t = 0` (which would have been opaque under the old convention) and visible RGB; [`fmt`] handles platform byte-swap and [`dark`] inverts the RGB at compile time. Constants here keep `α = 0` — colour palette only; the α-byte is set per-pixel at the use site (`opacity << 24 | dark(theme_const)`).
 //!
-//! At the OS boundary, [`crate::paint::finalize_for_os`] does a single `pixel ^= 0x00FFFFFF` that flips RGB darkness back to visible; α passes thru (already opacity-direction in storage) — putting the pixel in the format the host compositor wants.
+//! At the OS boundary, [`crate::paint::finalize_for_os`] decodes each pixel once as light over black ([`to_sdr_over_black`]: the darkness is premultiplied, so the visible code is `α − darkness`, thru the display map); α passes thru (already opacity-direction in storage), putting the pixel in the premultiplied format the host compositor wants.
 
 /// Display colour-space matrix slot.
 ///
