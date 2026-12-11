@@ -59,6 +59,8 @@ pub struct AndroidShell<A: FluorApp<P>, P: Finalize = Argb8> {
     touch_last_y: Coord,
     /// Distance the finger has travelled since DOWN. Past `TOUCH_SLOP` the gesture is a SCROLL and the tap arbiter is disarmed (Nick 2026-09-16: "disable selecting anything once scroll or zoom is entered until full release") — the arbiter alone only checks that the release lands on the same element, and a list row moves WITH the finger, so a scroll used to select whatever it ended on.
     touch_travel: Coord,
+    /// What the finger went down on, kept until the press ends: a press on an element that ends with no activation is said in the log with why (`touch_dropped`), since a tap that does nothing leaves no other trace.
+    touch_pressed: HitId,
     /// Last-known good last_tick used by `tick`-style apps.
     #[allow(dead_code)]
     last_tick: Option<Instant>,
@@ -94,6 +96,7 @@ impl<A: FluorApp<P>, P: Finalize> AndroidShell<A, P> {
             touch_last_x: 0.0,
             touch_last_y: 0.0,
             touch_travel: 0.0,
+            touch_pressed: HIT_NONE,
             last_tick: None,
             frame_stat: (None, 0, 0, 0.0, 0.0, 0.0),
         };
@@ -233,21 +236,29 @@ impl<A: FluorApp<P>, P: Finalize> AndroidShell<A, P> {
                     self.touch_last_x = self.cursor_x;
                     self.touch_last_y = self.cursor_y;
                     self.touch_travel = 0.0;
+                    self.touch_pressed = hit;
                 }
                 FEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                     let hit = self.hit_under_cursor();
                     if let Some(id) = self.pointer.on_up(hit) {
                         self.dispatch_activate(id);
+                    } else if self.touch_pressed != HIT_NONE {
+                        log::info!("TOUCH: the press on element {} activated nothing: lifted over element {} at ({:.0}, {:.0}) after {:.0} px of travel", self.touch_pressed, hit, self.cursor_x, self.cursor_y, self.touch_travel);
                     }
+                    self.touch_pressed = HIT_NONE;
                     self.touch_down = false;
                 }
                 FEvent::CursorMoved { .. } => {
                     let hit = self.hit_under_cursor();
                     if self.pointer.on_move(hit) {
+                        self.touch_dropped("the finger moved onto another element", hit);
                         self.window.mark_dirty();
                     }
                 }
                 FEvent::CursorLeft => {
+                    if self.pointer.held_id() != HIT_NONE {
+                        self.touch_dropped("the system cancelled the gesture", HIT_NONE);
+                    }
                     self.pointer.on_cancel();
                     self.touch_down = false;
                 }
@@ -266,6 +277,7 @@ impl<A: FluorApp<P>, P: Finalize> AndroidShell<A, P> {
                     // A drag past the slop is a scroll: the press is no longer a tap, whatever the release lands on.
                     self.touch_travel += dx.abs() + dy.abs();
                     if self.touch_travel > self.touch_slop() && self.pointer.held_id() != HIT_NONE {
+                        self.touch_dropped("the finger travelled past the tap slop", HIT_NONE);
                         self.pointer.on_cancel();
                         self.window.mark_dirty();
                     }
@@ -279,6 +291,15 @@ impl<A: FluorApp<P>, P: Finalize> AndroidShell<A, P> {
         }
         self.window.mark_dirty();
         self.poll_keyboard()
+    }
+
+    /// A press that will activate nothing, said once with its cause: the element pressed, what is under the finger now, how far it travelled and the slop it is held to.
+    fn touch_dropped(&mut self, why: &str, now: HitId) {
+        if self.touch_pressed == HIT_NONE {
+            return;
+        }
+        log::info!("TOUCH: the press on element {} is dropped: {} (now over element {} at ({:.0}, {:.0}), {:.0} px of travel, slop {:.0} px)", self.touch_pressed, why, now, self.cursor_x, self.cursor_y, self.touch_travel, self.touch_slop());
+        self.touch_pressed = HIT_NONE;
     }
 
     /// The scroll-vs-tap slop in pixels: a sixty-fourth of the effective span (≈ the width of a finger's wobble at any zoom — the same notch the zoom feed uses). It was a QUARTER of the span (photon field report 2026-10-01, "after a scroll on the contact screen it triggers a select"): on a phone that is a few hundred pixels, so every scroll shorter than a third of the screen released as a tap on whatever row the finger stopped over.
