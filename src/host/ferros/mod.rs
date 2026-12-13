@@ -4,7 +4,7 @@
 //!
 //! Touches (owner 2026-11-28: "Touch, ideally doorbelled or event related of course"): a thread of the shell's own holds the touch server's CHANGES call with its `WAIT` byte (ferros payloads/touch, op 0), answered only when a contact event lands, and hands the records to the frame loop thru the bell; it holds the next once the frame loop has taken them, so the server's squash of a slow reader's moves holds as before. Behind, it holds no call (another window's touches are not this one's, and a held call would take them from the reader in front); in front again it reads and drops what queued meanwhile, then holds.
 //!
-//! Front, behind and keys (ferros WINDOWS.md "The helm", owner 2026-11-11: "Home backgrounds the kist so depending on how it was designed, like Photon, it doesn't die but it stops rendering everything and stops playing anything except for notifications", "back should signal escape to the app and go up one page"): a thread of the shell's own holds the display's op 62, answered when the display puts this window behind, brings it to the front or hands it a key. Behind, the frame loop draws nothing and reads no touches: it sleeps until the display or the app's own threads ring (`Bell`), taking in the app's user events and its tick as they come, and the app hears it lost focus (`Event::Focused(false)`, `on_focus_changed(false)`). In front again: focus back, `on_window_shown`, and the next frame drawn whole. Back's Escape arrives as a key press and release, as from a keyboard.
+//! Front, behind and keys (ferros WINDOWS.md "The helm", owner 2026-11-11: "Home backgrounds the kist so depending on how it was designed, like Photon, it doesn't die but it stops rendering everything and stops playing anything except for notifications", "back should signal escape to the app and go up one page"): a thread of the shell's own holds the display's op 62, answered when the display puts this window behind, brings it to the front or hands it a key. Behind, the frame loop draws nothing and reads no touches: it sleeps until the display or the app's own threads ring (`Bell`), taking in the app's user events and its tick as they come, and the app hears it lost focus (`Event::Focused(false)`, `on_focus_changed(false)`). In front again: focus back, `on_window_shown`, and the next frame drawn whole. A display that ends is not the person sending the window behind (the owner, 2026-12-13: "Should be able to install whatever you want whenever you want and if that breaks something we fuckedup and it needs fixed"): the window is held, nothing drawn and no touch read, and the app is told nothing; the display after it says where the window stands, and the app hears that, behind or in front, as it is. Back's Escape arrives as a key press and release, as from a keyboard.
 //!
 //! The keyboard (ferros WINDOWS.md "The keyboard"): when the app's focused widget wants the soft keyboard (`FluorApp::wants_keyboard`, as on Android) the host asks the display for it (op 68), and lets it go when focus leaves the field. The system keyboard then types into this window thru the display: its text arrives on the same held op 62 as an IME commit (`Event::Ime(Ime::Commit)`), its enter and delete as key presses and releases, in the order they were typed, and the rows it covers as `FluorApp::on_keyboard_inset`, so the app keeps its field above them. The text itself never goes to the console.
 //!
@@ -317,7 +317,7 @@ struct BellState {
     /// The display asked for the window's hit ids since the last take (`EV_IDS`).
     ids: bool,
     /// A show failed: the display that took it ended (the kernel fails the calls a server that ended had taken).
-    /// Set by the frame loop, cleared by the watch's next answer, which comes from the display after it (ferros WINDOWS.md "A display started again"); meanwhile the window is held behind.
+    /// Set by the frame loop, cleared by the watch's next answer, which comes from the display after it (ferros WINDOWS.md "A display started again"); meanwhile the window is held (`FerrosShell::held`): nothing drawn, no touch read, the app not told.
     /// Not taken: it stands until a display answers.
     lost: bool,
     /// The watch has ended (`watch`): no display answers this window any more (two failed calls in a row, or a display without op 62), or there never was a watch.
@@ -378,7 +378,7 @@ impl Bell {
         Rung { behind: s.behind, typed: core::mem::take(&mut s.typed), inset: s.inset.take(), safe: s.safe.take(), bake: core::mem::take(&mut s.bake), ids: core::mem::take(&mut s.ids), lost: s.lost, gone: s.gone, touches }
     }
 
-    /// The touch thread's records, for the frame loop: kept while the window is in front, dropped while it is behind or held behind on a lost display (they were made on another window).
+    /// The touch thread's records, for the frame loop: kept while the window is in front, dropped while it is behind or held on a lost display (they were made on another window).
     fn touched(&self, records: &[u8]) {
         let mut s = self.state.lock().unwrap();
         if s.behind || s.lost {
@@ -400,10 +400,10 @@ impl Bell {
         was_behind
     }
 
-    /// Whether the window is behind now, as the display last said (or held behind on a lost display), without taking anything: the one gate the frame's draw reads (`FerrosShell::draw`).
-    fn behind(&self) -> bool {
+    /// Whether the window is behind now, as the display last said, and whether it is held on a lost display, without taking anything: the gates the frame's draw reads (`FerrosShell::draw`).
+    fn word(&self) -> (bool, bool) {
         let s = self.state.lock().unwrap();
-        s.behind || s.lost
+        (s.behind, s.lost)
     }
 
     /// Asleep until anything rings since the last take, or until `at` (the app's own deadline, when it has one ahead).
@@ -628,6 +628,8 @@ pub struct FerrosShell<A: FluorApp<P>, P: PanelPixel = Argb8> {
     full_next: bool,
     /// Behind (home, or another kist in front; `set_behind`): no frame is drawn, whatever marks the window dirty, and a scale set meanwhile is only kept (`zoom_owed`).
     behind: bool,
+    /// Held (`set_held`): the display that took a show ended and none has answered since, so no frame is drawn; the app is not told, for the person did nothing, and hears behind or in front from the display after it.
+    held: bool,
     /// The app scale set while behind (`set_zoom`): the viewport takes each new ru at once, and the app hears the change once, in front again (`set_behind`), with one relayout.
     zoom_owed: crate::host::panel::OwedZoom,
     /// The last draw was the app's own frame (`FluorApp::render_own`), not the scratch.
@@ -701,6 +703,7 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
             wake,
             bell,
             full_next: false,
+            held: false,
             behind: false,
             zoom_owed: crate::host::panel::OwedZoom::default(),
             own: false,
@@ -796,10 +799,33 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
     /// A scale set while behind (`set_zoom`) reaches the app here, in front again: one `on_zoom_set` for the whole change and one relayout, before the whole frame.
     /// Behind or in front as the bell says now (`Bell::behind`), the change said to the app once (`set_behind`): read by every path that would lay out or draw, whatever loop calls it.
     fn follow_bell(&mut self) {
-        let held = self.bell.behind();
-        if held != self.behind {
-            self.set_behind(held);
+        let (behind, lost) = self.bell.word();
+        if behind != self.behind {
+            self.set_behind(behind);
         }
+        self.set_held(lost);
+    }
+
+    /// Held while no display answers (`lost`), and let go when the display after it does: held, the finger let go as behind lets it go, and nothing said of focus; let go, the next frame drawn whole for the new display, which holds nothing of this window, and `on_window_shown` when it is in front. Said once a change, as `set_behind`.
+    pub fn set_held(&mut self, held: bool) {
+        if held == self.held {
+            return;
+        }
+        self.held = held;
+        if held {
+            if self.finger.take().is_some() && !self.pinch_muted {
+                self.on_pointer(&[FEvent::CursorLeft]);
+            }
+            self.pinch = [None, None];
+            self.pinch_muted = false;
+            self.pinch_scaled = false;
+            return;
+        }
+        if !self.behind {
+            self.app.on_window_shown();
+        }
+        self.full_next = true;
+        self.window.mark_dirty();
     }
 
     /// Said once a change: the frame loop and the draw (`draw`, from the bell) may both bring the same change, and the second is nothing.
@@ -956,7 +982,7 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
         }
         // Behind, nothing is drawn whatever marked the window dirty (a scale step, a resize, a safe area, a bake, a message): no render work at all, the dirt kept, and the first frame in front drawn whole (`set_behind`).
         // The bell is read at the top as well as by the frame loop, so whatever loop calls the draw, the display's word (behind, the screen off, a lost display) is the one gate.
-        if self.behind {
+        if self.behind || self.held {
             return false;
         }
         // With a hit plane, ids owed at rest are a frame of their own though nothing else changed (ferros docs/HITMAP.md "The plane is the map, written at rest"): the plane shown is stale and no finger is down (the lift's pass, or the first pass after a glide's last scroll frame), or the ids are wanted now (`ids_wanted`).
@@ -1651,8 +1677,6 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
         if lost && gone {
             return Err(String::from("the display ended, and none answers this window"));
         }
-        // A display that took a show ended: the window is held behind (no touch read, nothing drawn or shown) until the watch hears the display after it, which says where the window stands there (behind, until the deck brings it to the front).
-        let now_behind = now_behind || lost;
         // The safe area (the display's word at the window's first show and as its full screen turns): where the app keeps its own controls, the system's in front of the corners.
         if let Some(a) = safe {
             println!("fluor: the safe area is the circle at ({}, {}) radius {}, the system holding {}", a.cx, a.cy, a.r, match (a.top, a.bottom) { (true, true) => "both halves outside it", (false, true) => "the bottom half outside it", (true, false) => "the top half outside it", (false, false) => "nothing" });
@@ -1680,7 +1704,12 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
                 foreign = 0;
             }
         }
-        if behind {
+        // A display that took a show ended: the window is held (no touch read, nothing drawn or shown) until the watch hears the display after it, which says where the window stands there; the app is told nothing of it, for the person did nothing (`set_held`), and hears the new display's word, behind or in front, above.
+        if lost != shell.held {
+            println!("fluor: {}", if lost { "the display ended: held, nothing drawn, until a display answers" } else { "a display answers again" });
+            shell.set_held(lost);
+        }
+        if behind || lost {
             // Behind: no touch read, no frame drawn or shown; the app's own sends and its tick taken in as they come, then asleep until the display or the app's threads ring, or the app's own deadline ahead (one already past is a frame it wants, which waits until it is in front).
             shell.events_only();
             if shell.close {
@@ -1791,11 +1820,11 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
                 28
             };
             let mut rr = [0u8; 4];
-            // A show answered ERR is a display that ended holding it (the kernel fails the calls a server that ended had taken): the frame is lost and the app runs on, its window held behind (`lost`) until the watch hears the display after it, which says where the window stands there (ferros WINDOWS.md "A display started again": behind, until the deck brings it to the front).
+            // A show answered ERR is a display that ended holding it (the kernel fails the calls a server that ended had taken): the frame is lost and the app runs on, its window held (`lost`: nothing drawn, the app not told) until the watch hears the display after it, which says where the window stands there (ferros WINDOWS.md "A display started again").
             // The app ends only when the watch has ended too (`gone`: no display answers any more), never by counting failures (2026-11-20: a display restarted under an app ended it).
             // The display after it starts in tens of milliseconds at least, so this is set long before its first answer, which clears it.
             if sys::call(display, &m[..len], &mut rr) == sys::ERR {
-                println!("fluor: the display ended holding a frame; held behind until a display answers again");
+                println!("fluor: the display ended holding a frame; held until a display answers again");
                 bell.ring(|s| s.lost = true);
             } else {
                 let t_shown = sys::now();
