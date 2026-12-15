@@ -1315,8 +1315,10 @@ struct DesktopShell<A: FluorApp<P>, P: Finalize> {
     #[cfg(target_os = "linux")]
     span_pushed_back: Option<(u32, u32)>,
     /// The position the window manager last imposed on Linux's spanning surface, and when fluor moved it back. Muffin puts the desktop-wide surface at the origin of the monitor it decides the window lives on — at launch the one under the pointer, and again later at moments of its own — so the app drew one monitor-width off, its controls and close button off-screen (2026-11-04). Every such move is answered by moving back; only the same position imposed again within a second is adopted, so an insistent WM cannot start a loop.
+    #[cfg(target_os = "linux")]
     span_moved_back: Option<((i32, i32), std::time::Instant)>,
     /// When the host started, and when the visible window last changed monitor — what tells a window manager's move of the spanning surface apart from a request: one in the first moments is its placement of a new window, one right after fluor's own move-to-monitor is the WM acting on the same Super+Shift+Arrow ([`Self::handle_surface_moved`]).
+    #[cfg(target_os = "linux")]
     started: std::time::Instant,
     last_monitor_move: Option<std::time::Instant>,
     /// macOS: whether WE hid the OS pointer with `NSCursor.hide` (counted, so it must be balanced by exactly one `unhide`). winit's `set_cursor_visible(false)` is a cursor RECT with an invisible cursor, which AppKit only honours on a key window whose rects it consults — on this click-thru, multi-surface compositor the arrow simply stayed (field 2026-09-20: "a normal teeny tiny one" beside the painted shape). Hiding the pointer process-wide is what a viewer painting the host's cursor actually wants, and it is undone the moment the app asks for any other icon or the pointer leaves.
@@ -1415,7 +1417,9 @@ impl<A: FluorApp<P>, P: Finalize> DesktopShell<A, P> {
             pending_full_repaint: true,
             #[cfg(target_os = "linux")]
             span_pushed_back: None,
+            #[cfg(target_os = "linux")]
             span_moved_back: None,
+            #[cfg(target_os = "linux")]
             started: std::time::Instant::now(),
             last_monitor_move: None,
             #[cfg(target_os = "macos")]
