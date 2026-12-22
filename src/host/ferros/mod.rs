@@ -657,6 +657,8 @@ pub struct FerrosShell<A: FluorApp<P>, P: PanelPixel = Argb8> {
     ids_wanted: bool,
     /// The plane the frame just drawn wrote its ids into, for the present to name (`hits_shown`); None for a frame that wrote none.
     ids_into: Option<usize>,
+    /// The tint each hit id's pixels carry in the surface since the last present ([`Self::present_overlay`]), by id; 0 is none.
+    overlay_last: Vec<u32>,
 }
 
 impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
@@ -718,6 +720,7 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
             plane: None,
             ids_wanted: false,
             ids_into: None,
+            overlay_last: Vec::new(),
         };
         shell.with_context(|app, ctx| app.init(ctx));
         shell.with_context(|app, ctx| app.on_resize(width, height, ctx));
@@ -1131,6 +1134,7 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
     pub fn present(&mut self, surface: &mut [u64], stride: usize, fx: usize, fy: usize, bake: Option<&crate::host::panel::Bake>) {
         let t0 = sys::now();
         self.present_rows(surface, stride, fx, fy, bake);
+        self.present_overlay(surface, stride, fx, fy, bake);
         if let (true, false, false, Some(b)) = (self.layers.is_some(), self.own, self.app_bakes, bake) {
             self.present_layers(surface, stride, fx, fy, b);
         }
@@ -1140,6 +1144,125 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
             s.move_surface += self.t_moved - t0;
             s.convert += sys::now() - self.t_moved;
         }
+    }
+
+    /// The hover and focus tints ([`FluorApp::overlay_deltas`]; a focused text field's black interior is one), laid into the surface after the rows are converted, as the windowed host lays them into its screen buffer ([`crate::paint::apply_overlay`]): the scratch stays clean, and a tinted pixel is the scratch's pixel with its id's delta on its darkness ([`crate::pixel::Pixel::tint_g2t8`]), converted as every other pixel of the frame is.
+    /// Until 2026-12-22 this host laid none, so a focused field kept its base fill on ferros (the owner, of Photon's: "textbox does not turn black like it should tho, stays dk grey").
+    /// An id whose delta changed since the last present has its whole box converted again, clean, then tinted with the new delta; an id whose delta stands is tinted again only where this present converted (those pixels were just written clean).
+    /// Rows the surface moved (a scroll's copy, a ring's new origin) carry their tint with them, as they carry their pixels.
+    /// Where the ids come from: the app's map ([`FluorApp::hit_test_map`]) when the display gave no hit plane. With a hit plane they are the plane this frame wrote, or the plane shown when it wrote none: ids are written at rest, so while a finger is down a tinted widget that moves is tinted where the plane last saw it, until the frame at rest.
+    /// Not laid: a delta with [`crate::paint::OVERLAY_SQRT_BRIGHTEN`] (a lift of the visible 8-bit colour, which this surface does not hold), and a pixel the content's scratch holds nothing of (α 0: a widget of the chrome's layer, whose pixels are not in this buffer).
+    fn present_overlay(&mut self, surface: &mut [u64], stride: usize, fx: usize, fy: usize, bake: Option<&crate::host::panel::Bake>) {
+        if self.own || self.app_bakes {
+            return;
+        }
+        let (w, h) = (self.viewport.width_px as usize, self.viewport.height_px as usize);
+        let mut deltas = self.app.overlay_deltas();
+        for d in deltas.iter_mut() {
+            if *d & crate::paint::OVERLAY_SQRT_BRIGHTEN != 0 {
+                *d = 0;
+            }
+        }
+        // Nothing tinted now and nothing tinted in the surface: no work, and no table asked of the app.
+        if deltas.iter().all(|&d| d == 0) && self.overlay_last.iter().all(|&d| d == 0) {
+            return;
+        }
+        let ids = deltas.len().max(self.overlay_last.len());
+        deltas.resize(ids, 0);
+        self.overlay_last.resize(ids, 0);
+        let bboxes = self.app.overlay_bboxes(w, h);
+        let frame = PixelRect::new(0, 0, w, h);
+        let changed = self.changed.cut(w, h);
+        let baked = bake.filter(|_| self.layers.is_some());
+        let ring = self.ring;
+        // The ids' rows: with a hit plane, the plane this frame wrote, else the plane shown (a frame that writes none claims into the map's own memory, which is neither moved nor cleared and nobody reads); without one, the app's map, kept every frame.
+        // (first id, ids a row, the frame's first id from it)
+        let (ids_at, ids_stride, ids_origin) = match &self.plane {
+            Some(p) => (p.plane(self.ids_into.unwrap_or(p.shown())) as *const HitId, p.stride, p.origin),
+            None => {
+                let Some((map, mw, mh)) = self.app.hit_test_map() else { return };
+                // WHY/PROOF: the map is the app's, sized on its own schedule; the scan below reads it at every pixel of the frame, so a map of another width or too short is not read (the tints then wait for the frame that has one).
+                if mw != w || mh < h || map.len() < w * h {
+                    return;
+                }
+                (map.as_ptr() as *const HitId, w, 0)
+            }
+        };
+        let scratch = &self.scratch;
+        let mut run: Vec<P> = Vec::new();
+        for id in 1..ids {
+            let (d, was) = (deltas[id], self.overlay_last[id]);
+            if d == 0 && was == 0 {
+                continue;
+            }
+            // WHY/PROOF: `bboxes` is the app's table, which may be shorter than the deltas' or hold a rect past the frame; `get` falls back to the whole frame and the meet keeps the scan inside the scratch and the map.
+            let bbox = meet(bboxes.get(id).copied().flatten().unwrap_or(frame), frame);
+            // The box whole, or its share of each rect this present converted (as many as those, which the array holds; `push` leaves an empty one out).
+            let mut regions = crate::canvas::DamageRects::EMPTY;
+            if d != was {
+                regions.push(bbox);
+            } else {
+                for c in changed.as_slice() {
+                    let r = meet(*c, bbox);
+                    if r.x0 < r.x1 && r.y0 < r.y1 {
+                        regions.push(r);
+                    }
+                }
+            }
+            for &c in regions.as_slice() {
+                // The region in surface coordinates, cut where it meets the ring, as `present_rows` cuts a changed rect.
+                let s = PixelRect::new(fx + c.x0, fy + c.y0, fx + c.x1, fy + c.y1);
+                let (pieces, n) = match ring {
+                    Some(g) => g.pieces(s),
+                    None => {
+                        let mut one = [(PixelRect::empty(), 0usize); crate::paint::ring::RING_PIECES];
+                        one[0] = (s, s.y0);
+                        (one, 1)
+                    }
+                };
+                for &(p, at) in &pieces[..n] {
+                    let (x0, y0, x1, y1) = (p.x0 - fx, p.y0 - fy, p.x1 - fx, p.y1 - fy);
+                    self.written.0.push(PixelRect::new(p.x0, at, p.x1, at + (y1 - y0)));
+                    for y in y0..y1 {
+                        let dst = &mut surface[(at + y - y0) * stride..(at + y - y0 + 1) * stride];
+                        // SAFETY: row `y` of the frame, `w` ids: inside the app's map (its length checked above), or inside the plane, which is the panel's size with the frame's rows at its origin inside it (`HitPlane::lend`'s own proof); read only, and nothing writes ids during a present.
+                        let hit = unsafe { core::slice::from_raw_parts(ids_at.add(ids_origin + y * ids_stride), w) };
+                        let src = &scratch[y * w..(y + 1) * w];
+                        // A delta that changed: the row's part of the box clean first, so pixels tinted by the old delta hold none.
+                        if d != was {
+                            match baked {
+                                Some(b) => P::to_baked(&src[x0..x1], &mut dst[fx + x0..fx + x1], b),
+                                None => P::to_panel(&src[x0..x1], &mut dst[fx + x0..fx + x1]),
+                            }
+                        }
+                        if d == 0 {
+                            continue;
+                        }
+                        // Each run of the id's pixels that hold something: tinted in a row of its own, converted where it stands.
+                        let mut x = x0;
+                        while x < x1 {
+                            if hit[x] != id as HitId || src[x].alpha() == 0 {
+                                x += 1;
+                                continue;
+                            }
+                            let a = x;
+                            run.clear();
+                            while x < x1 && hit[x] == id as HitId && src[x].alpha() != 0 {
+                                run.push(src[x].tint_g2t8(d));
+                                x += 1;
+                            }
+                            match baked {
+                                Some(b) => P::to_baked(&run, &mut dst[fx + a..fx + x], b),
+                                None => P::to_panel(&run, &mut dst[fx + a..fx + x]),
+                            }
+                        }
+                    }
+                }
+                // The show names what this present changed: the region with the rows' own.
+                self.shown = self.shown.union(c);
+            }
+        }
+        self.overlay_last = deltas;
     }
 
     /// A layered window's own part of the present (ferros docs/GPU-COMPOSE.md 3.2): the chrome layer baked into its own surface where the frame changed, inside the box it may hold anything in (outside it that surface is see-through from the start), and each surface's coverage tiles classed again where this present wrote it.
