@@ -293,7 +293,7 @@ const KEY_AGAIN: u8 = 0x79;
 /// The most records one reply of the touch server's op 0 carries (ferros payloads/touch, CHANGES); it holds up to 64 waiting.
 const TOUCH_BATCH: usize = 1 << 4;
 /// A contact record's bytes (ferros payloads/touch; ferros_sys `touch::REC`): id, phase, kind, pressure, x u16, y u16, major u16, minor u16, then `at u64`, the timer's count when the driver read the report (ferros forge 61d737e8, 2026-12-22: 20 bytes where it was 12, every reader at once, no reader of the old form kept).
-/// Nothing here reads the time yet.
+/// The time goes to the app with each contact (`Contact::at`).
 const TOUCH_RECORD: usize = 20;
 /// Op 0's second byte: the call is held while nothing is new, answered when the next contact event lands (ferros payloads/touch, 2026-11-28).
 const TOUCH_WAIT: u8 = 1;
@@ -532,12 +532,13 @@ fn listen(touch: u64, bell: Arc<Bell>) {
     }
 }
 
-/// A contact record from the touch server (12 bytes): id, phase (0 enter, 1 move, 2 leave), kind, pressure, x, y, and the rest unused here.
+/// A contact record from the touch server (`TOUCH_RECORD`): id, phase (0 enter, 1 move, 2 leave), x, y in frame pixels, and `at`, the timer's count when the driver read the report (ticks of `ferros_sys::freq`), which an app takes a finger's speed from (Mahere's fling, 2026-12-22); the rest unused here.
 pub struct Contact {
     pub id: u8,
     pub phase: u8,
     pub x: u16,
     pub y: u16,
+    pub at: u64,
 }
 
 /// A frame's stages summed over the frames since the last console line, in counter ticks (2026-11-17, the owner: "61ms to shift memory and draw 1/16 the screen?"): the scratch moved by the scroll hint, the damage cleared, the app's render, the surface moved, the damage converted (baked) into it, and op 22's call; with how many frames and the pixels they drew and converted.
@@ -1885,7 +1886,7 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
                 }
                 continue;
             }
-            contacts.push(Contact { id: rec[0], phase: rec[1], x: x as u16, y: y as u16 });
+            contacts.push(Contact { id: rec[0], phase: rec[1], x: x as u16, y: y as u16, at: u64::from_le_bytes(rec[12..20].try_into().unwrap()) });
         }
         touched += contacts.len() as u64;
         input(&mut shell, &contacts);
