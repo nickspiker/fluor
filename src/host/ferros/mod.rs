@@ -972,6 +972,11 @@ impl<A: FluorApp<P>, P: PanelPixel> FerrosShell<A, P> {
         into.is_some()
     }
 
+    /// The app's own frame changed nothing on the glass (`FluorApp::own_changed` an empty rect: Mahere between the strips of its still frame) and wrote no ids into a plane: no show, for a show is the display composing the window again, on the GPU the app's next run then waits for (ferros 2026-12-22: about 3 ms of every one of Mahere's runs, the doorbell to the GPU's start).
+    fn own_unchanged(&self) -> bool {
+        self.own && self.ids_into.is_none() && self.app.own_changed().is_some_and(|c| c.is_empty())
+    }
+
     /// Tick the app and, when anything is dirty, render into the scratch buffer. True when a frame was drawn.
     pub fn draw(&mut self) -> bool {
         // Behind or in front as the display says now, before anything is laid out (`follow_bell`).
@@ -1889,7 +1894,8 @@ pub fn run_app_with<P: PanelPixel, A: FluorApp<P> + 'static>(app: A, caps: Caps,
         }
         let t = sys::now();
         shell.display_bakes = bake.is_some();
-        if shell.draw() {
+        // An own frame that changed nothing is not shown (`FerrosShell::own_unchanged`).
+        if shell.draw() && !shell.own_unchanged() {
             let t_drawn = sys::now();
             shell.present(surface, pw, fx, fy, bake.as_deref());
             // The plane this frame's ids went into named in the head, nothing copied (ferros docs/HITMAP.md "The plane is the map"); the show says whether it wrote any.

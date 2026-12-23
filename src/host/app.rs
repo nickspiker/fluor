@@ -892,7 +892,7 @@ pub trait FluorApp<P: crate::pixel::Pixel = crate::pixel::Argb8> {
         None
     }
 
-    /// The part of [`Self::own_surface`]'s frame that differs from the frame shown before it (in viewport pixels), which the host's show names as changed so the display composes that part alone (ferros, 2026-11-22: Lumis's camera screen showed its whole surface as changed for every counter's tick, about 27 shows a second at about 20 ms of the display's each, and the display's render thread held the X3 at 100 % until it throttled). `None` (the default): the whole frame, as always.
+    /// The part of [`Self::own_surface`]'s frame that differs from the frame shown before it (in viewport pixels), which the host's show names as changed so the display composes that part alone (ferros, 2026-11-22: Lumis's camera screen showed its whole surface as changed for every counter's tick, about 27 shows a second at about 20 ms of the display's each, and the display's render thread held the X3 at 100 % until it throttled). `None` (the default): the whole frame, as always. An empty rect: nothing changed, and the frame is not shown again (ferros 2026-12-22: Mahere's still frame drawn in strips, each a show of the unchanged window).
     fn own_changed(&self) -> Option<crate::canvas::PixelRect> {
         None
     }
