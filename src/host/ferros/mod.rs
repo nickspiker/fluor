@@ -292,8 +292,9 @@ const KEY_UP: u8 = 0x52;
 const KEY_AGAIN: u8 = 0x79;
 /// The most records one reply of the touch server's op 0 carries (ferros payloads/touch, CHANGES); it holds up to 64 waiting.
 const TOUCH_BATCH: usize = 1 << 4;
-/// A contact record's bytes (ferros payloads/touch): id, phase, kind, pressure, x u16, y u16, major u16, minor u16.
-const TOUCH_RECORD: usize = 12;
+/// A contact record's bytes (ferros payloads/touch; ferros_sys `touch::REC`): id, phase, kind, pressure, x u16, y u16, major u16, minor u16, then `at u64`, the timer's count when the driver read the report (ferros forge 61d737e8, 2026-12-22: 20 bytes where it was 12, every reader at once, no reader of the old form kept).
+/// Nothing here reads the time yet.
+const TOUCH_RECORD: usize = 20;
 /// Op 0's second byte: the call is held while nothing is new, answered when the next contact event lands (ferros payloads/touch, 2026-11-28).
 const TOUCH_WAIT: u8 = 1;
 
