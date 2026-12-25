@@ -18,6 +18,9 @@ pub(super) struct HittestMonitor {
     pub win_y: Arc<AtomicI32>,
     pub win_w: Arc<AtomicU32>,
     pub win_h: Arc<AtomicU32>,
+    /// The PRIMARY screen's height in POINTS: the flip that lands `mouseLocation`'s bottom-left origin in the top-left global space.
+    /// It moves when the displays change (a resolution change, another screen made main), so the host sets it again then thru [`Self::set_screen_h`]; a value fixed at launch put every entry test off by the difference and left the window click-thru over itself.
+    screen_h: Arc<AtomicU32>,
     /// The home window to wake on the entry edge — armed by the host when it flips hittest off (the home can change across monitors, so it is re-armed every time). `try_lock` in the callback: a contended lock just defers the wake to the next global move, it never blocks the run loop.
     wake: Arc<Mutex<Option<Arc<Window>>>>,
     _monitor: *mut objc2::runtime::AnyObject,
@@ -42,6 +45,8 @@ impl HittestMonitor {
         let ww = Arc::new(AtomicU32::new(0));
         let wh = Arc::new(AtomicU32::new(0));
         let wake: Arc<Mutex<Option<Arc<Window>>>> = Arc::new(Mutex::new(None));
+        let sh = Arc::new(AtomicU32::new(screen_h));
+        let sh2 = sh.clone();
 
         let flag = reenter_flag.clone();
         let wx2 = wx.clone();
@@ -58,7 +63,7 @@ impl HittestMonitor {
         let on_move = std::rc::Rc::new(move || {
             let loc: NSPoint = NSEvent::mouseLocation();
             // NSEvent mouseLocation: bottom-left origin. Flip Y to top-left.
-            let screen_h = screen_h as f64;
+            let screen_h = sh2.load(Ordering::Relaxed) as f64;
             let cx = loc.x as i32;
             let cy = (screen_h - loc.y) as i32;
 
@@ -104,6 +109,7 @@ impl HittestMonitor {
                 win_y: wy,
                 win_w: ww,
                 win_h: wh,
+                screen_h: sh,
                 wake,
                 _monitor: raw as *mut AnyObject,
                 _local: local.map_or(std::ptr::null_mut(), |l| Retained::into_raw(l) as *mut AnyObject),
@@ -117,6 +123,11 @@ impl HittestMonitor {
         self.win_y.store(y, Ordering::Relaxed);
         self.win_w.store(w, Ordering::Relaxed);
         self.win_h.store(h, Ordering::Relaxed);
+    }
+
+    /// The primary screen's height in points changed (the displays were reconfigured).
+    pub fn set_screen_h(&self, h: u32) {
+        self.screen_h.store(h, Ordering::Relaxed);
     }
 
     /// Check and clear the re-entry flag.

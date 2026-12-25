@@ -1106,7 +1106,7 @@ pub fn run_app_recoverable<P: Finalize, A: FluorApp<P> + 'static>(
 // ============================================================================ Everything below this point is `host-winit`-only — DesktopShell + winit event loop. AndroidShell lives at [`crate::host::android::shell`]. ============================================================================
 
 /// Visible-window placement inside the fullscreen compositor surfaces. fluor runs fullscreen transparent OS windows owning each display — the "window" the consumer paints into is a sub-rect at `(x, y)` with `(w, h)` pixels. `(x, y, w, h)` are GLOBAL virtual-desktop units (winit's monitor-position space); each surface blits the window at `(x, y) − surface.origin`, so on a single monitor at origin (0, 0) these are numerically the old screen-space coords. WindowRect is mutated by drag-to-move (changes `x, y`) and resize-drag (changes `w, h`); both are in-buffer operations that don't touch the OS window geometry.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(feature = "host-winit")]
 struct WindowRect {
     x: i32,
@@ -1880,6 +1880,122 @@ impl<A: FluorApp<P>, P: Finalize> DesktopShell<A, P> {
         };
         self.pending_full_repaint = true;
         self.apply_window_rect(rect);
+    }
+
+    /// The displays were reconfigured (macOS: `NSApplicationDidChangeScreenParametersNotification`): a display plugged in or out, a resolution or arrangement change, another display made main.
+    /// Everything fluor knew about the screens came from launch, and the global point space is anchored to the MAIN display, so all of it can be stale at once.
+    /// Stale surface origins put the cursor in the wrong place, so the shell judged it outside a window it was over and went click-thru: the click fell to the app behind, which came forward and took it (Nick 2026-12-24, after monitor changes).
+    /// Re-read every display, pin each surface back onto its own, close the surfaces whose display is gone, spawn dormant ones for new displays, carry the window with its display and clamp it onto what remains, then re-assert the click-thru state from scratch.
+    #[cfg(target_os = "macos")]
+    fn rebuild_macos_surfaces(&mut self, event_loop: &ActiveEventLoop) {
+        // PRIMARY FIRST, same ordering rule as `resumed`: monitors[0] is the main display, the origin of the global point space.
+        let mut mons: Vec<winit::monitor::MonitorHandle> = Vec::new();
+        if let Some(p) = event_loop.primary_monitor() {
+            mons.push(p);
+        }
+        for m in event_loop.available_monitors() {
+            if !mons.iter().any(|q| *q == m) {
+                mons.push(m);
+            }
+        }
+        if mons.is_empty() || self.surfaces.is_empty() {
+            return;
+        }
+        self.monitors = mons.iter().map(monitor_rect_of).collect();
+        log::info!("FLUOR-MON: displays changed → {} monitor(s): {:?}", self.monitors.len(), self.monitors);
+
+        // The home's origin before and after: a display keeps the windows on it when the arrangement moves, so the window moves with its display.
+        let old_home_origin = self.surfaces.get(self.home).map(|s| s.origin);
+        let old_home = self.home;
+        let mut new_home = None;
+        let mut kept: Vec<MonitorSurface> = Vec::with_capacity(self.surfaces.len());
+        for (i, s) in std::mem::take(&mut self.surfaces).into_iter().enumerate() {
+            if mons.iter().any(|m| *m == s.monitor) {
+                if i == old_home {
+                    new_home = Some(kept.len());
+                }
+                kept.push(s);
+            } else {
+                log::info!("FLUOR-MON: surface {i} closes (its display is gone)");
+            }
+        }
+        self.surfaces = kept;
+        // Each kept surface follows its display: origin and scale now, size thru the Resized the request below brings (`handle_surface_resized` reallocates the buffers there).
+        for s in self.surfaces.iter_mut() {
+            let m = monitor_rect_of(&s.monitor);
+            s.origin = m.origin;
+            s.scale = s.monitor.scale_factor();
+            s.pixel_ratio = s.scale;
+            s.work_area = m.work_area;
+            s.needs_full_blit = true;
+            s.window.set_outer_position(winit::dpi::LogicalPosition::new(m.origin.0 as f64, m.origin.1 as f64));
+            let _ = s.window.request_inner_size(winit::dpi::LogicalSize::new(m.size.0 as f64, m.size.1 as f64));
+        }
+        // A display with no surface yet gets one, dormant like every non-anchor surface at launch.
+        for m in mons.iter() {
+            if self.surfaces.iter().any(|s| s.monitor == *m) {
+                continue;
+            }
+            let mut s = self.create_monitor_surface(event_loop, m.clone(), false, None);
+            s.dormant = true;
+            s.surface_ready = true;
+            log::info!("FLUOR-MON: surface {} opens for a new display at {:?}", self.surfaces.len(), s.origin);
+            self.surfaces.push(s);
+        }
+        if self.anchor >= self.surfaces.len() {
+            self.anchor = 0;
+        }
+
+        // Carry the window with its display; if that display is gone, it lands on the main one and the clamp below pulls it on.
+        let mut want = self.window_rect;
+        match (new_home, old_home_origin) {
+            (Some(h), Some(o)) => {
+                self.home = h;
+                want.x += self.surfaces[h].origin.0 - o.0;
+                want.y += self.surfaces[h].origin.1 - o.1;
+            }
+            _ => {
+                self.home = 0;
+                want.x = self.surfaces[0].origin.0;
+                want.y = self.surfaces[0].origin.1;
+            }
+        }
+        // A maximized window refills its display's work area, as after a Linux layout change; any other keeps its size, clamped onto the displays that remain.
+        let rect = if self.saved_rect_for_maximize.is_some() {
+            let carried = self.window_rect;
+            self.window_rect = want;
+            let r = self.maximized_rect();
+            self.window_rect = carried;
+            r
+        } else {
+            self.clamp_rect_to_monitors(want)
+        };
+        self.pending_full_repaint = true;
+        if rect == self.window_rect {
+            // Nothing moved, so `apply_window_rect` would return early; do its re-election and click-thru reset here.
+            self.update_home();
+            self.refresh_involvement();
+            if let Some(m) = self.hittest_monitor.as_ref() {
+                let (hx, hy, hw, hh) = self.hittable_rect();
+                m.update_rect(hx, hy, hw, hh);
+            }
+            self.hittest_off = false;
+        } else {
+            self.apply_window_rect(rect);
+        }
+        if let Some(m) = self.hittest_monitor.as_ref() {
+            m.set_screen_h(self.monitors[0].size.1);
+        }
+        // Every surface's region is pushed again: the dedupe compares against regions taken in the old geometry.
+        for si in 0..self.surfaces.len() {
+            self.surfaces[si].last_input_region = (0, 0, 0, 0);
+            self.push_input_region(si);
+        }
+        self.apply_macos_hittest();
+        self.settle_rebase();
+        if let Some(w) = self.home_window() {
+            w.request_redraw();
+        }
     }
 
     /// DPI settle rebase (phase C): once the window SETTLES on a home surface whose scale differs from `window_scale` — drag release, resize release, restore-from-maximize, a home `ScaleFactorChanged` — re-anchor the geometry to the new scale so apparent size stays constant and the straddle passes collapse back to one.
@@ -4009,6 +4125,11 @@ impl<A: FluorApp<P> + 'static, P: Finalize> ApplicationHandler<A::UserEvent> for
             for (code, down) in drained.keys {
                 self.raw_key(code, down);
             }
+        }
+        // The displays were reconfigured (macos_screen): re-read them all before anything below judges the cursor or the window against the old geometry.
+        #[cfg(target_os = "macos")]
+        if super::macos_screen::take_layout_change() {
+            self.rebuild_macos_surfaces(event_loop);
         }
         // The display went dark or came back (macos_screen): fold it into the app's focus and deliver the edge exactly as a window's focus change is delivered — the raw Focused event, then on_focus_changed.
         #[cfg(target_os = "macos")]
